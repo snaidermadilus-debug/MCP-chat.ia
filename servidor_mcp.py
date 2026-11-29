@@ -6,6 +6,21 @@ import socket
 mcp = MCPServer("TuxServer")
 
 @mcp.tool()
+def definir_diretorio(pasta: str) -> str:
+    """Define a pasta de trabalho para ferramentas relativas e comandos deste servidor MCP."""
+    try:
+        caminho = os.path.realpath(os.path.expanduser(pasta))
+        if not os.path.isdir(caminho):
+            return f"Erro: '{caminho}' não existe ou não é uma pasta."
+        if not os.access(caminho, os.R_OK | os.X_OK):
+            return f"Erro: sem permissão para acessar '{caminho}'."
+        os.chdir(caminho)
+        return f"Pasta de trabalho MCP alterada para: {caminho}"
+    except Exception as erro:
+        return f"Erro ao definir pasta de trabalho: {erro}"
+
+
+@mcp.tool()
 def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
     """Lista todos os arquivos e subpastas de um diretório com verificação rigorosa de existência, permissões e tipo de caminho."""
     try:
@@ -183,7 +198,7 @@ def executar_comando(comando: str) -> str:
         res_limpo = (prefixo + saida).strip()
         return res_limpo if res_limpo else "Comando executado com sucesso (sem saída de texto no stdout/stderr)."
     except subprocess.TimeoutExpired:
-        return f"Aviso: O comando '{comando}' excedeu o tempo limite (25s) e continuará rodando em segundo plano."
+        return f"Comando interrompido: excedeu o limite de 25s e o processo foi encerrado."
     except Exception as e:
         return f"Erro fatal ao executar comando: {e}"
 

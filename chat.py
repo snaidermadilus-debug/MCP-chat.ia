@@ -139,6 +139,7 @@ COMANDOS = {
     "/clear": "limpa a conversa e a memória (alias: /limpar)",
     "/mu": "troca de provedor/modelo (aliases: /model, /modelo)",
     "/esforco": "configura o esforço de raciocínio [baixo|medio|alto]",
+    "/pasta": "define a pasta de trabalho [caminho] (alias: /workspace)",
     "/tools": "lista as ferramentas MCP conectadas",
     "/status": "mostra provedor, modelo, modo, tempo e uso estimado",
     "/modo": "alterna entre auto-aceitar e perguntar antes de rodar comandos",
@@ -171,7 +172,7 @@ class Sessao:
         self.inicio = time.time()
         self.turnos = 0
         self.tokens = 0
-        self.modo = "auto"                 # "auto" ou "perguntar"
+        self.modo = "perguntar"            # exige confirmação para comandos sugeridos pela IA
         self.esforco_raciocinio = "medio"  # "baixo", "medio", "alto"
         self.ultimo_resultado = ""
         self.ferramentas = []
@@ -607,7 +608,7 @@ def criar_sessao_prompt():
     )
 
 
-def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo=""):
+async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo=""):
     """Solicita a entrada do usuário com quebra de linha automática e histórico robusto."""
     modo_str = "auto-aceitar" if (sessao_obj and sessao_obj.modo == "auto") else "perguntar"
     esforco_str = sessao_obj.esforco_raciocinio if sessao_obj else "medio"
@@ -627,7 +628,7 @@ def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo=""):
             interno = largura - 2
             print(f"{C_CINZA}╭{'─' * interno}╮{C_RESET}")
 
-            texto = sessao_prompt.prompt(
+            texto = await sessao_prompt.prompt_async(
                 HTML('<b><style fg="#55C7F2">❯ </style></b>'),
                 bottom_toolbar=HTML(toolbar_html),
                 multiline=False,
@@ -912,8 +913,23 @@ def podar_historico_se_necessario(historico, limite_turnos=24):
     return historico
 
 
+def validar_diretorio_trabalho(pasta):
+    caminho = os.path.realpath(os.path.expanduser(pasta))
+    if not os.path.isdir(caminho):
+        raise ValueError(f"A pasta não existe ou não é um diretório: {caminho}")
+    if not os.access(caminho, os.R_OK | os.X_OK):
+        raise PermissionError(f"Sem permissão para acessar a pasta: {caminho}")
+    return caminho
+
+
 async def main():
     config = carregar_config()
+    pasta_salva = config.get("diretorio_trabalho")
+    if pasta_salva:
+        try:
+            os.chdir(validar_diretorio_trabalho(pasta_salva))
+        except (OSError, ValueError) as erro:
+            msg_sistema(f"Pasta de trabalho salva indisponível; usando a pasta atual. {erro}")
     provedor, api_key, modelo = setup_ia(config)
     sessao_prompt = criar_sessao_prompt()
     sessao = Sessao()
@@ -923,7 +939,7 @@ async def main():
 
     console.print(f"[{CINZA}]Conectando ao servidor MCP e preparando ferramentas...[/]")
     server_params = StdioServerParameters(
-        command="python",
+        command=sys.executable,
         args=[os.path.join(BASE_DIR, "servidor_mcp.py")]
     )
 
@@ -933,14 +949,15 @@ async def main():
             mcp_tools = await session.list_tools()
             sessao.ferramentas = [t.name for t in mcp_tools.tools]
 
+            ferramentas_ia = [t for t in mcp_tools.tools if t.name != "definir_diretorio"]
             gemini_tools = [{"function_declarations": [
                 {"name": t.name, "description": t.description, "parameters": t.input_schema}
-                for t in mcp_tools.tools
+                for t in ferramentas_ia
             ]}]
 
             openai_tools = [{"type": "function", "function": {
                 "name": t.name, "description": t.description, "parameters": t.input_schema}
-            } for t in mcp_tools.tools]
+            } for t in ferramentas_ia]
 
             def preparar_gemini(chave):
                 cliente = genai.Client(api_key=chave)
@@ -972,7 +989,7 @@ async def main():
 
             while True:
                 try:
-                    user_input = pedir_entrada(sessao_prompt, sessao, provedor, modelo)
+                    user_input = await pedir_entrada(sessao_prompt, sessao, provedor, modelo)
                 except (EOFError, KeyboardInterrupt):
                     console.print(f"\n[{LARANJA}]✻[/] Desligando o TuxAssist... Falou!")
                     break
@@ -1004,6 +1021,28 @@ async def main():
                     banner(provedor, modelo)
                     print("\a", end="")
                     console.print(f"[{VERDE_OK}]✔[/] Trocado para [bold]{escape(provedor.upper())}[/] ([{CINZA}]{escape(modelo)}[/])\n")
+                    continue
+
+                if cmd == "/pasta" or cmd.startswith("/pasta ") or cmd == "/workspace" or cmd.startswith("/workspace "):
+                    partes = texto_cmd.split(maxsplit=1)
+                    if len(partes) == 1:
+                        msg_sistema(f"Pasta de trabalho atual: {os.getcwd()} (uso: /pasta /caminho/absoluto)")
+                        console.print()
+                        continue
+                    try:
+                        nova_pasta = validar_diretorio_trabalho(partes[1])
+                        resposta = await session.call_tool("definir_diretorio", arguments={"pasta": nova_pasta})
+                        texto_resposta = texto_da_ferramenta(resposta)
+                        if getattr(resposta, "isError", False) or texto_resposta.startswith("Erro"):
+                            raise RuntimeError(texto_resposta)
+                        os.chdir(nova_pasta)
+                        config["diretorio_trabalho"] = nova_pasta
+                        salvar_config(config)
+                        resetar_conversa()
+                        msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
+                    except Exception as erro:
+                        msg_erro(f"Não foi possível alterar a pasta: {erro}")
+                    console.print()
                     continue
 
                 if cmd.startswith("/esforco"):
@@ -1135,19 +1174,22 @@ async def main():
                                 stream = None
                                 for retry in range(1, max_retries_gemini + 1):
                                     try:
-                                        stream = cliente_gemini.models.generate_content_stream(
+                                        stream = await cliente_gemini.aio.models.generate_content_stream(
                                             model=modelo, contents=historico_gemini, config=config_gemini
                                         )
                                         break
                                     except GeminiAPIError as gerr:
-                                        if getattr(gerr, "code", 0) == 429 or "429" in str(gerr):
-                                            espera = _extrair_tempo_espera_429(str(gerr)) or (3.0 * (2 ** (retry - 1)))
-                                            status.parar()
-                                            console.print(f"[{AMBAR}]⚠ Rate limit Gemini (429). Aguardando {espera:.1f}s (Tentativa {retry}/{max_retries_gemini})...[/]")
-                                            await asyncio.sleep(espera)
-                                            status.iniciar()
-                                        else:
-                                            raise gerr
+                                        if getattr(gerr, "code", 0) != 429 and "429" not in str(gerr):
+                                            raise
+                                        if retry == max_retries_gemini:
+                                            raise RuntimeError(
+                                                f"Rate limit Gemini persistente após {max_retries_gemini} tentativas: {gerr}"
+                                            ) from gerr
+                                        espera = _extrair_tempo_espera_429(str(gerr)) or (3.0 * (2 ** (retry - 1)))
+                                        status.parar()
+                                        console.print(f"[{AMBAR}]⚠ Rate limit Gemini (429). Aguardando {espera:.1f}s (Tentativa {retry + 1}/{max_retries_gemini})...[/]")
+                                        await asyncio.sleep(espera)
+                                        status.iniciar()
 
                                 texto_acumulado = ""
                                 fcs = []
@@ -1156,7 +1198,7 @@ async def main():
                                     primeiro_token = True
                                     live_render = None
 
-                                    for chunk in stream:
+                                    async for chunk in stream:
                                         pedaco = chunk.text or ""
                                         if pedaco:
                                             if primeiro_token:

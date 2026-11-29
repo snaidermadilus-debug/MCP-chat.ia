@@ -52,6 +52,19 @@ def testar_mcp_ferramentas():
     print("  ✔ Teste 12 (Execução de ferramenta MCP bash): PASSOU")
 
 
+def testar_diretorio_de_trabalho():
+    print("🧪 Testando configuração da pasta de trabalho...")
+    cwd_original = os.getcwd()
+    try:
+        with tempfile.TemporaryDirectory() as pasta:
+            resposta = servidor_mcp.definir_diretorio(pasta)
+            assert os.getcwd() == os.path.realpath(pasta), f"Diretório MCP não foi alterado: {os.getcwd()}"
+            assert os.path.realpath(pasta) in resposta
+        print("  ✔ Alteração do diretório MCP: PASSOU")
+    finally:
+        os.chdir(cwd_original)
+
+
 def testar_tamanhos_e_mensagens():
     print("🧪 Testando Manipulação de Mensagens Longas e Formatador...")
 
@@ -66,8 +79,8 @@ def testar_tamanhos_e_mensagens():
     print("  ✔ Teste 2 (Mensagem de 2.000 caracteres): PASSOU")
 
     # 3. Testar redigir segredos
-    cofre.registrar_segredo("sk-secretkey1234567890")
-    redigido = cofre.redigir("Minha chave é sk-secretkey1234567890 ok?")
+    chat.registrar_segredo("sk-secretkey1234567890")
+    redigido = chat.redigir("Minha chave é sk-secretkey1234567890 ok?")
     assert "[REDACTED]" in redigido and "sk-secretkey1234567890" not in redigido
     print("  ✔ Teste de Redação de Segredos: PASSOU")
 
@@ -90,6 +103,7 @@ if __name__ == "__main__":
     print(" RUNNING TUXASSIST V2.2 SUITE DE TESTES ")
     print("==========================================")
     testar_mcp_ferramentas()
+    testar_diretorio_de_trabalho()
     testar_tamanhos_e_mensagens()
     testar_rate_limit_parser()
     print("\n✅ TODOS OS TESTES PASSARAM COM SUCESSO!")

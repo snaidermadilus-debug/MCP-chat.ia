@@ -1,0 +1,5 @@
+{
+ "provedor_atual": "gemini",
+ "modelo_atual": "gemini-3.5-flash",
+ "diretorio_trabalho": "/data/data/com.termux/files/home"
+}
