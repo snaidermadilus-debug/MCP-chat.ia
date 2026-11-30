@@ -67,7 +67,7 @@ class CodexAppServer:
                 "clientInfo": {
                     "name": "tuxassist",
                     "title": "TuxAssist",
-                    "version": "2.7.5",
+                    "version": "2.8.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },

@@ -6,9 +6,27 @@ coverage/
 *.log
 .env*
 !.env.example
+*.tmp.*
+*.invalido*
+*.enc*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials*.json
+secrets.*
+token*.json
+auth.json
+.netrc
+.npmrc
+.pypirc
+.git-credentials
 __pycache__/
 *.pyc
 
 tuxassist_web_config.json
 tuxassist_config.json
+tuxassist_context.json
 tuxassist_chaves.enc

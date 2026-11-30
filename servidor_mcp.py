@@ -2,11 +2,22 @@ from mcp.server.mcpserver import MCPServer
 import os
 import subprocess
 import socket
+import re
+import threading
+import shlex
+
+_WORKSPACE_LOCK = threading.RLock()
+_WORKSPACE = os.path.realpath(os.getcwd())
 
 
-def _caminho_na_pasta_de_trabalho(caminho: str) -> str:
+def _obter_pasta_trabalho() -> str:
+    with _WORKSPACE_LOCK:
+        return _WORKSPACE
+
+
+def _caminho_na_pasta_de_trabalho(caminho: str, raiz=None) -> str:
     """Resolve um caminho e impede que ferramentas de leitura escapem do CWD."""
-    raiz = os.path.realpath(os.getcwd())
+    raiz = os.path.realpath(raiz or _obter_pasta_trabalho())
     expandido = os.path.expanduser(caminho)
     alvo = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(raiz, expandido))
     try:
@@ -17,18 +28,51 @@ def _caminho_na_pasta_de_trabalho(caminho: str) -> str:
         raise PermissionError("O caminho está fora da pasta de trabalho selecionada.")
     return alvo
 
+
+def _arquivo_com_credenciais(caminho: str) -> bool:
+    partes = [parte.lower() for parte in os.path.normpath(caminho).split(os.sep)]
+    nome = partes[-1]
+    excecoes = {".env.example", ".env.sample", ".env.template"}
+    if any(parte in {".ssh", ".gnupg", ".aws"} for parte in partes):
+        return True
+    if nome.startswith(".env") and nome not in excecoes:
+        return True
+    if nome in {".netrc", ".npmrc", ".pypirc", ".git-credentials", "auth.json", "credentials.json", "token.json", "tokens.json", "cookies.sqlite"}:
+        return True
+    if nome.startswith(("secret.", "secrets.", "credential.", "credentials.")):
+        return True
+    return os.path.splitext(nome)[1] in {".enc", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"} or bool(re.fullmatch(r"id_(?:rsa|dsa|ecdsa|ed25519)", nome))
+
+
+def redigir_conteudo(texto: str) -> str:
+    texto = re.sub(
+        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+        "[CHAVE PRIVADA REDIGIDA]", texto,
+    )
+    texto = re.sub(
+        r"\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b",
+        "[SEGREDO REDIGIDO]", texto,
+    )
+    return re.sub(
+        r"(?im)((?:[\"']?)[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization)[\w.-]*[\"']?\s*[:=]\s*)[\"']?[^,\r\n}]*",
+        r"\1[SEGREDO REDIGIDO]", texto,
+    )
+
 mcp = MCPServer("TuxServer")
 
 @mcp.tool()
 def definir_diretorio(pasta: str) -> str:
     """Define a pasta de trabalho para ferramentas relativas e comandos deste servidor MCP."""
     try:
-        caminho = os.path.realpath(os.path.expanduser(pasta))
+        expandido = os.path.expanduser(pasta)
+        caminho = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(_obter_pasta_trabalho(), expandido))
         if not os.path.isdir(caminho):
             return f"Erro: '{caminho}' não existe ou não é uma pasta."
         if not os.access(caminho, os.R_OK | os.X_OK):
             return f"Erro: sem permissão para acessar '{caminho}'."
-        os.chdir(caminho)
+        global _WORKSPACE
+        with _WORKSPACE_LOCK:
+            _WORKSPACE = caminho
         return f"Pasta de trabalho MCP alterada para: {caminho}"
     except Exception as erro:
         return f"Erro ao definir pasta de trabalho: {erro}"
@@ -38,8 +82,8 @@ def definir_diretorio(pasta: str) -> str:
 def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
     """Lista todos os arquivos e subpastas de um diretório com verificação rigorosa de existência, permissões e tipo de caminho."""
     try:
-        cwd = os.getcwd()
-        caminho_abs = _caminho_na_pasta_de_trabalho(pasta)
+        cwd = _obter_pasta_trabalho()
+        caminho_abs = _caminho_na_pasta_de_trabalho(pasta, cwd)
 
         # 1. Verifica se o caminho realmente existe
         if not os.path.exists(caminho_abs):
@@ -144,8 +188,11 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
 def ler_arquivo(arquivo: str) -> str:
     """Lê e retorna o conteúdo de um arquivo de texto no Termux com validações de existência e limite de tamanho."""
     try:
-        cwd = os.getcwd()
-        caminho_abs = _caminho_na_pasta_de_trabalho(arquivo)
+        cwd = _obter_pasta_trabalho()
+        caminho_abs = _caminho_na_pasta_de_trabalho(arquivo, cwd)
+
+        if _arquivo_com_credenciais(caminho_abs):
+            return "Leitura bloqueada: o caminho parece conter credenciais ou material privado."
 
         if not os.path.exists(caminho_abs):
             return (
@@ -174,7 +221,7 @@ def ler_arquivo(arquivo: str) -> str:
         with open(caminho_abs, 'r', encoding='utf-8', errors='replace') as f:
             conteudo = f.read()
 
-        return conteudo if conteudo else "(Arquivo existente, porém está vazio - 0 bytes)"
+        return redigir_conteudo(conteudo) if conteudo else "(Arquivo existente, porém está vazio - 0 bytes)"
 
     except PermissionError as erro:
         return f"Erro de Permissão ao ler o arquivo '{arquivo}': {erro}"
@@ -185,8 +232,8 @@ def ler_arquivo(arquivo: str) -> str:
 def procurar_arquivos(nome_ou_padrao: str, pasta: str = ".") -> str:
     """Procura por arquivos ou subpastas cujo nome contenha o termo pesquisado (busca recursiva)."""
     try:
-        cwd = os.getcwd()
-        caminho_abs = _caminho_na_pasta_de_trabalho(pasta)
+        cwd = _obter_pasta_trabalho()
+        caminho_abs = _caminho_na_pasta_de_trabalho(pasta, cwd)
         if not os.path.exists(caminho_abs):
             return f"Erro: Diretório de busca '{pasta}' não existe (CWD: {cwd})."
 
@@ -238,7 +285,17 @@ def procurar_arquivos(nome_ou_padrao: str, pasta: str = ".") -> str:
 def executar_comando(comando: str) -> str:
     """Executa um comando no terminal do Termux e retorna a saída (stdout + stderr). Útil para rodar scripts, compilar, etc."""
     try:
-        resultado = subprocess.run(comando, shell=True, capture_output=True, text=True, timeout=25)
+        try:
+            partes = shlex.split(comando)
+        except ValueError:
+            partes = []
+        if partes and partes[0] == "cd" and len(partes) <= 2:
+            destino = partes[1] if len(partes) == 2 else os.path.expanduser("~")
+            return definir_diretorio(destino)
+        resultado = subprocess.run(
+            comando, shell=True, capture_output=True, text=True, timeout=25,
+            cwd=_obter_pasta_trabalho(),
+        )
         saida = (resultado.stdout or "") + (resultado.stderr or "")
         ret_code = resultado.returncode
         prefixo = f"[Código de retorno: {ret_code}]\n" if ret_code != 0 else ""
@@ -263,13 +320,12 @@ def comando_remoto_esp32(comando: str) -> str:
         return "Configure TUXASSIST_ESP32_PORT entre 1 e 65535."
     
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect((ip_esp32, porta))
-        s.recv(1024) 
-        s.sendall((comando + "\n").encode('utf-8'))
-        resposta = s.recv(4096).decode('utf-8')
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect((ip_esp32, porta))
+            s.recv(1024)
+            s.sendall((comando + "\n").encode('utf-8'))
+            resposta = s.recv(4096).decode('utf-8')
         return resposta.strip()
     
     except Exception as e:

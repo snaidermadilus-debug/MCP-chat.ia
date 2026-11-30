@@ -12,6 +12,7 @@ import shlex
 import urllib.request
 import urllib.error
 import unicodedata
+import contexto as contexto_modulo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cofre  # cofre criptografado das chaves de API (cofre.py)
@@ -55,7 +56,7 @@ except ImportError:
     print("❌ Falta a biblioteca do Gemini! Rode: python -m pip install google-genai rich")
     exit()
 
-VERSAO = "2.7.5"
+VERSAO = "2.8.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -148,7 +149,7 @@ COMANDOS = {
     "/mu": "troca de provedor/modelo (aliases: /model, /modelo)",
     "/esforco": "esforço automático ou manual [auto|baixo|medio|alto]",
     "/auto": "seleciona esforço e modelo automaticamente por pedido",
-    "/pasta": "define a pasta de trabalho [caminho] (alias: /workspace)",
+    "/pasta": "define a pasta de trabalho [caminho] (aliases: /workspace, /parta)",
     "/permissao": "configura permissões [total|media|restrita] [permanente]",
     "/tools": "lista as ferramentas MCP conectadas",
     "/status": "mostra provedor, modelo, modo, tempo e uso estimado",
@@ -193,7 +194,17 @@ class Sessao:
 
 
 _SEGREDOS = set()
-_PADROES_CHAVE = re.compile(r"(AIza[0-9A-Za-z_\-]{30,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,})")
+_PADROES_CHAVE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{30,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
+    r"mfa\.[\w-]{80,}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,})"
+)
+_PADROES_CHAVE_PRIVADA = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+)
+_PADROES_CREDENCIAL = re.compile(
+    r"(?im)(\b[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key)[\w.-]*[\"']?\s*[:=]\s*)[\"']?.*$"
+)
 
 
 def registrar_segredo(valor):
@@ -205,7 +216,9 @@ def redigir(texto):
     texto = str(texto)
     for s in sorted(_SEGREDOS, key=len, reverse=True):
         texto = texto.replace(s, "[REDACTED]")
-    return _PADROES_CHAVE.sub("[REDACTED]", texto)
+    texto = _PADROES_CHAVE_PRIVADA.sub("[CHAVE PRIVADA REDIGIDA]", texto)
+    texto = _PADROES_CREDENCIAL.sub(r"\1[SEGREDO REDIGIDO]", texto)
+    return _PADROES_CHAVE.sub("[SEGREDO REDIGIDO]", texto)
 
 
 def contem_chave(texto):
@@ -994,10 +1007,12 @@ def mostrar_resultado(texto, max_linhas=4):
     linhas = bruto.splitlines() or ["(sem saída)"]
     erro = bruto.startswith(("Erro", "Falha", "O usuário negou"))
     cor = VERMELHO if erro else CINZA
-    for i, l in enumerate(linhas[:max_linhas]):
+    linhas_exibidas = linhas if max_linhas is None else linhas[:max_linhas]
+    for i, linha in enumerate(linhas_exibidas):
         prefixo = "  ⎿  " if i == 0 else "     "
-        console.print(f"[{cor}]{escape(prefixo + l[:150])}[/]", highlight=False)
-    if len(linhas) > max_linhas:
+        conteudo = prefixo + (linha if max_linhas is None else linha[:150])
+        console.print(f"[{cor}]{escape(conteudo)}[/]", highlight=False)
+    if max_linhas is not None and len(linhas) > max_linhas:
         console.print(f"[{CINZA}]     … +{len(linhas) - max_linhas} linhas (/ultimo mostra tudo)[/]")
 
 
@@ -1058,7 +1073,7 @@ class SpinnerPensando:
 
 
 INSTRUCOES = (
-    "Você é o TuxAssist v2.7.5, um assistente de terminal com acesso às ferramentas do Termux no Android, "
+    "Você é o TuxAssist v2.8.0, um assistente de terminal com acesso às ferramentas do Termux no Android, "
     "respeitando as permissões e a pasta de trabalho selecionadas pelo usuário.\n"
     "Este é um ambiente local. Responda com clareza e objetividade.\n\n"
     "REGRAS DE OURO E FLUXO INTELIGENTE DE TRABALHO:\n"
@@ -1077,7 +1092,10 @@ INSTRUCOES = (
     "responda brevemente e aguarde o próximo pedido. Se o caminho não estiver claro, pergunte qual é.\n"
     "6. PERMISSÕES: Todas as ferramentas, inclusive Bash e ferramentas remotas, passam pela autorização local do cliente. "
     "Nunca afirme que uma ação foi executada se a ferramenta retornar que o usuário a negou.\n"
-    "7. RACIOCÍNIO INTERNO OBJETIVO: Analise o problema internamente antes de agir. Não exiba rascunhos gigantes cosmo-internos. "
+    "7. CONTINUIDADE E PLANEJAMENTO: Use o estado operacional e o histórico da conversa para resolver referências como 'esse arquivo', 'ali' e 'continue'. "
+    "Para pedidos com várias etapas, identifique os passos, execute ferramentas na ordem necessária e confira os resultados antes de declarar conclusão. "
+    "Após falha, use a mensagem completa, identifique a causa e faça uma tentativa corrigida; não repita o mesmo comando sem mudança.\n"
+    "8. RACIOCÍNIO INTERNO OBJETIVO: Analise o problema internamente antes de agir. Não exiba rascunhos gigantes cosmo-internos. "
     "   Apresente respostas finais estruturadas, diretas e limpas."
 )
 
@@ -1089,6 +1107,8 @@ OPERADORES_SHELL = set(";&|<>")
 
 
 def _caminho_no_workspace(caminho, cwd=None):
+    if any(caractere in str(caminho) for caractere in "$*?[]"):
+        return False
     cwd = os.path.realpath(cwd or os.getcwd())
     caminho = os.path.expanduser(caminho)
     alvo = os.path.realpath(caminho if os.path.isabs(caminho) else os.path.join(cwd, caminho))
@@ -1202,8 +1222,10 @@ def classificar_comando_shell(comando, cwd=None):
 
 
 def classificar_acao(nome, args):
-    if nome in ("listar_arquivos", "ler_arquivo", "procurar_arquivos", "definir_diretorio"):
+    if nome in ("listar_arquivos", "ler_arquivo", "procurar_arquivos"):
         return "leitura"
+    if nome == "definir_diretorio":
+        return "importante"
     if nome == "executar_comando":
         return classificar_comando_shell(args.get("comando", ""))
     # A ferramenta remota e qualquer ferramenta não reconhecida podem ter efeitos laterais.
@@ -1334,15 +1356,52 @@ async def executar_ferramenta(session, nome, args, sessao, status=None):
             sessao.ultimo_resultado = texto
             return texto
 
+    houve_erro = False
     try:
-        resultado = await session.call_tool(nome, arguments=args)
-        texto = texto_da_ferramenta(resultado)
+        comando_cd = None
+        if nome == "executar_comando":
+            try:
+                partes_cd = shlex.split(str(args.get("comando", "")))
+                if len(partes_cd) in (1, 2) and partes_cd[0] == "cd":
+                    comando_cd = partes_cd[1] if len(partes_cd) == 2 else os.path.expanduser("~")
+            except ValueError:
+                pass
+        if comando_cd is not None:
+            destino_cd = os.path.realpath(os.path.expanduser(comando_cd))
+            resultado = await session.call_tool("definir_diretorio", arguments={"pasta": destino_cd})
+            texto = texto_da_ferramenta(resultado)
+            houve_erro = bool(getattr(resultado, "isError", False))
+            if not getattr(resultado, "isError", False) and not texto.startswith("Erro"):
+                os.chdir(destino_cd)
+                if getattr(sessao, "contexto", None):
+                    sessao.contexto.definir_cwd(destino_cd)
+        else:
+            resultado = await session.call_tool(nome, arguments=args)
+            texto = texto_da_ferramenta(resultado)
+            houve_erro = bool(getattr(resultado, "isError", False))
     except Exception as erro_mcp:
+        houve_erro = True
         texto = f"Erro na ferramenta: {erro_mcp}"
 
     texto = redigir(texto)
-    mostrar_resultado(texto)
+    comando = args.get("comando", "")
+    listagem_completa = nome == "listar_arquivos" or (
+        nome == "executar_comando" and isinstance(comando, str) and argumentos_ls_direto(comando) is not None
+    )
+    mostrar_resultado(texto, max_linhas=None if listagem_completa else 4)
     sessao.ultimo_resultado = texto
+    contexto = getattr(sessao, "contexto", None)
+    if contexto:
+        arquivo = ""
+        if nome == "ler_arquivo" and not texto.startswith(("Erro", "Leitura bloqueada")):
+            arquivo = os.path.realpath(os.path.join(os.getcwd(), str(args.get("arquivo", ""))))
+        argumentos_resumo = ", ".join(f"{k}={v}" for k, v in args.items())
+        estado_execucao = "falha" if houve_erro or texto.lower().startswith(("erro", "falha", "comando interrompido", "leitura bloqueada")) or "[código de retorno:" in texto.lower() else "concluída"
+        contexto.registrar_operacao(nome, f"{estado_execucao}; {argumentos_resumo}", arquivo=arquivo)
+        if nome == "listar_arquivos":
+            contexto.registrar_pastas_listadas(texto)
+        elif nome == "executar_comando" and argumentos_ls_direto(str(args.get("comando", ""))) is not None:
+            contexto.registrar_listagem_local(os.getcwd())
     return texto
 
 
@@ -1433,6 +1492,29 @@ def validar_diretorio_trabalho(pasta):
     return caminho
 
 
+def resolver_diretorio_inicial(config, pasta_padrao=None):
+    """Prioriza a pasta salva e usa a pasta do projeto como padrão de primeira execução."""
+    salva = config.get("diretorio_trabalho")
+    if isinstance(salva, str) and salva:
+        try:
+            return validar_diretorio_trabalho(salva)
+        except (OSError, TypeError, ValueError):
+            pass
+    return validar_diretorio_trabalho(pasta_padrao or BASE_DIR)
+
+
+def extrair_argumento_comando_pasta(texto):
+    """Aceita /pasta, /workspace e a variante digitada /parta."""
+    correspondencia = re.match(r"^/(?:pasta|workspace|parta)(?:\s+(.*))?$", texto.strip(), re.IGNORECASE)
+    return (correspondencia.group(1) or "").strip() if correspondencia else None
+
+
+def eh_comando_ultimo(texto):
+    """Reconhece /ultimo mesmo quando o usuário acrescenta instruções como 'mostra tudo'."""
+    partes = texto.strip().lower().split(maxsplit=1)
+    return bool(partes and partes[0] == "/ultimo")
+
+
 def argumentos_ls_direto(texto):
     """Reconhece comandos ls isolados para execução local sem chamar o modelo."""
     try:
@@ -1461,17 +1543,34 @@ def extrair_pedido_navegacao(texto):
     return caminho.rstrip("!?,;").strip()
 
 
+def extrair_cd_direto(texto):
+    """Reconhece cd isolado (sem shell composto) para persistir o diretório real."""
+    try:
+        partes = shlex.split(texto.strip())
+    except ValueError:
+        return None
+    if partes and partes[0] == "cd" and len(partes) <= 2:
+        return os.path.expanduser(partes[1]) if len(partes) == 2 else os.path.expanduser("~")
+    return None
+
+
 async def main():
     config = carregar_config()
     pasta_salva = config.get("diretorio_trabalho")
-    if pasta_salva:
-        try:
-            os.chdir(validar_diretorio_trabalho(pasta_salva))
-        except (OSError, ValueError) as erro:
-            msg_sistema(f"Pasta de trabalho salva indisponível; usando a pasta atual. {erro}")
+    try:
+        pasta_inicial = resolver_diretorio_inicial(config)
+        if isinstance(pasta_salva, str) and pasta_salva and os.path.realpath(os.path.expanduser(pasta_salva)) != pasta_inicial:
+            msg_sistema(f"Pasta salva indisponível; usando a pasta do projeto: {pasta_inicial}")
+        os.chdir(pasta_inicial)
+    except (OSError, ValueError) as erro:
+        msg_sistema(f"Não consegui acessar a pasta do projeto; mantendo a pasta atual. {erro}")
     provedor, api_key, modelo = setup_ia(config)
     sessao_prompt = criar_sessao_prompt()
     sessao = Sessao()
+    contexto = contexto_modulo.ContextoTuxAssist(
+        os.path.join(BASE_DIR, "tuxassist_context.json"), pasta_inicial
+    )
+    sessao.contexto = contexto
     esforco_salvo = config.get("esforco_raciocinio", "auto")
     if esforco_salvo in ("auto", "baixo", "medio", "alto"):
         sessao.esforco_raciocinio = esforco_salvo
@@ -1546,7 +1645,15 @@ async def main():
                 os.chdir(nova_pasta)
                 config["diretorio_trabalho"] = nova_pasta
                 salvar_config(config)
-                resetar_conversa()
+                contexto.definir_cwd(nova_pasta)
+                contexto.registrar_operacao("definir_diretorio", f"Diretório de trabalho: {nova_pasta}")
+                evento = f"[Estado atualizado] Diretório de trabalho alterado para {nova_pasta}. Preserve o contexto da tarefa."
+                historico_gemini.append(types.Content(role="user", parts=[types.Part.from_text(text=evento)]))
+                historico_gemini.append(types.Content(role="model", parts=[types.Part.from_text(text="Entendido; vou usar esse diretório nas próximas operações.")]))
+                mensagens_openai.extend([
+                    {"role": "user", "content": evento},
+                    {"role": "assistant", "content": "Entendido; vou usar esse diretório nas próximas operações."},
+                ])
                 return nova_pasta
 
             print("\a", end="")
@@ -1579,6 +1686,15 @@ async def main():
                     continue
 
                 pedido_navegacao = extrair_pedido_navegacao(texto_cmd)
+                if pedido_navegacao is None and re.search(r"\b(?:entra|entre|entrar|acessa|acesse|abrir|abre|abra)\b", texto_cmd, re.I):
+                    if re.search(r"\b(?:naquela|nessa|nesta|nela|ali)\s+pasta\b|\bnaquela\b", texto_cmd, re.I):
+                        pastas = contexto.estado.get("pastas_listadas", [])
+                        pedido_navegacao = pastas[-1] if pastas else None
+                    else:
+                        candidato = re.sub(r"(?i)^\s*(?:entra|entre|entrar|acessa|acesse|abrir|abre|abra)\s+(?:na|no|em|para|a)\s+", "", texto_cmd).strip(" .!?\"'")
+                        alvo_candidato = os.path.realpath(os.path.join(os.getcwd(), candidato))
+                        if candidato and re.fullmatch(r"[\w .@+-]+", candidato) and os.path.isdir(alvo_candidato):
+                            pedido_navegacao = candidato
                 if pedido_navegacao is not None:
                     if not pedido_navegacao:
                         msg_sistema("Qual é o caminho da pasta que você quer acessar?")
@@ -1596,6 +1712,16 @@ async def main():
                             msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
                         except Exception as erro:
                             msg_erro(f"Não foi possível alterar a pasta: {erro}")
+                    console.print()
+                    continue
+
+                pedido_cd = extrair_cd_direto(texto_cmd)
+                if pedido_cd is not None:
+                    try:
+                        nova_pasta = await trocar_diretorio(pedido_cd)
+                        msg_sucesso(f"Diretório de trabalho alterado: {nova_pasta}")
+                    except Exception as erro:
+                        msg_erro(f"Não foi possível alterar o diretório: {erro}")
                     console.print()
                     continue
 
@@ -1631,14 +1757,14 @@ async def main():
                     console.print(f"[{VERDE_OK}]✔[/] Trocado para [bold]{escape(provedor.upper())}[/] ([{CINZA}]{escape(modelo)}[/])\n")
                     continue
 
-                if cmd == "/pasta" or cmd.startswith("/pasta ") or cmd == "/workspace" or cmd.startswith("/workspace "):
-                    partes = texto_cmd.split(maxsplit=1)
-                    if len(partes) == 1:
+                argumento_pasta = extrair_argumento_comando_pasta(texto_cmd)
+                if argumento_pasta is not None:
+                    if not argumento_pasta:
                         msg_sistema(f"Pasta de trabalho atual: {os.getcwd()} (uso: /pasta /caminho/absoluto)")
                         console.print()
                         continue
                     try:
-                        nova_pasta = await trocar_diretorio(partes[1])
+                        nova_pasta = await trocar_diretorio(argumento_pasta)
                         msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
                     except Exception as erro:
                         msg_erro(f"Não foi possível alterar a pasta: {erro}")
@@ -1719,7 +1845,7 @@ async def main():
                     console.print()
                     continue
 
-                if cmd == "/ultimo":
+                if eh_comando_ultimo(texto_cmd):
                     console.print(f"[{LARANJA_SUAVE}]◆[/] [bold {BRANCO}]Última saída da ferramenta[/]")
                     console.print(f"[{CINZA}]{escape(sessao.ultimo_resultado or '(nenhuma ferramenta executada ainda)')}[/]", highlight=False)
                     console.print()
@@ -1822,6 +1948,8 @@ async def main():
                     console.print()
                     continue
 
+                contexto.registrar_pedido(user_input)
+
                 n_gemini = len(historico_gemini)
                 n_openai = len(mensagens_openai)
                 sessao.turnos += 1
@@ -1866,6 +1994,9 @@ async def main():
                             historico_gemini.append(
                                 types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
                             )
+                            config_turno = config_turno.model_copy(deep=True, update={
+                                "system_instruction": INSTRUCOES + contexto.prompt()
+                            })
 
                             while True:
                                 status.definir()
@@ -1985,6 +2116,7 @@ async def main():
 
                         else:
                             # OpenAI / Groq
+                            mensagens_openai[0]["content"] = INSTRUCOES + contexto.prompt()
                             mensagens_openai.append({"role": "user", "content": user_input})
                             mensagens_openai = podar_historico_se_necessario(mensagens_openai)
 
@@ -2025,6 +2157,7 @@ async def main():
 
                                     instrucoes_codex = (
                                         INSTRUCOES
+                                        + contexto.prompt()
                                         + "\n\nPara executar ações, use exclusivamente as ferramentas TuxAssist fornecidas. "
                                         + "Não use ferramentas internas do Codex para alterar arquivos nem executar comandos; "
                                         + "as ferramentas TuxAssist aplicam o nível de permissão escolhido pelo usuário."

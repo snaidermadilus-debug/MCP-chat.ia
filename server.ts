@@ -1,12 +1,33 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 type ToolArgs = Record<string, unknown>;
+
+function isSensitiveFile(file: string): boolean {
+  const parts = file.split(path.sep).map((part) => part.toLowerCase());
+  const name = parts.at(-1) || '';
+  const safeEnvFiles = new Set(['.env.example', '.env.sample', '.env.template']);
+  if (parts.some((part) => ['.ssh', '.gnupg', '.aws'].includes(part))) return true;
+  if (name.startsWith('.env') && !safeEnvFiles.has(name)) return true;
+  if (['.netrc', '.npmrc', '.pypirc', '.git-credentials', 'auth.json', 'credentials.json', 'token.json', 'tokens.json', 'cookies.sqlite'].includes(name)) return true;
+  if (/^(secret|secrets|credential|credentials)\./.test(name) || /^id_(rsa|dsa|ecdsa|ed25519)$/.test(name)) return true;
+  return ['.enc', '.pem', '.key', '.p12', '.pfx', '.jks', '.keystore'].includes(path.extname(name));
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, '[CHAVE PRIVADA REDIGIDA]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g, '[SEGREDO REDIGIDO]')
+    .replace(/((?:["']?)[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization)[\w.-]*["']?\s*[:=]\s*)["']?[^,\r\n}]*/gim, '$1[SEGREDO REDIGIDO]')
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s,]+/gim, '$1[SEGREDO REDIGIDO]');
+}
+
+const secretInputPattern = /(AIza[0-9A-Za-z_-]{30,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|mfa\.[\w-]{80,}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,})/;
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -23,6 +44,21 @@ const availableModels = [
   { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite · econômico' },
 ] as const;
 const defaultModel = 'gemini-3.5-flash-lite';
+type Effort = 'low' | 'medium' | 'high';
+
+function classifyEffort(message: string): Effort {
+  const normalized = message.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const highSignals = /\b(codigo|code|program|implemente|implementar|bug|erro|debug|corrija|corrigir|auditoria|seguranca|arquitetura|migracao|refator|analise completa|analise todo|otimiz|race condition|vazamento|deploy|build|typecheck|lint)\b/;
+  if (highSignals.test(normalized) || message.length > 1800 || (message.match(/\n/g)?.length ?? 0) >= 12 || /```/.test(message)) return 'high';
+  if (message.length > 350 || /\b(explique|explique|compare|resuma|resumir|analise|como funciona|por que|planeje|passo a passo|diferenca|diferenca entre)\b/.test(normalized)) return 'medium';
+  return 'low';
+}
+
+function modelForEffort(effort: Effort): string {
+  if (effort === 'high') return 'gemini-3.8-flash';
+  if (effort === 'medium') return 'gemini-3.6-flash';
+  return 'gemini-3.5-flash-lite';
+}
 app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));
 
@@ -108,19 +144,23 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
   try {
     if (name === 'ler_arquivo') {
       const file = await safePath(getString(args, 'arquivo'));
+      if (isSensitiveFile(file)) return 'Leitura bloqueada: o caminho parece conter credenciais ou material privado.';
       const stat = await fs.stat(file);
       if (!stat.isFile()) return 'O caminho informado não é um arquivo.';
       if (stat.size > 500 * 1024) return 'Arquivo maior que o limite de leitura de 500 KB.';
-      return (await fs.readFile(file, 'utf8')) || '(arquivo vazio)';
+      return redactSecrets((await fs.readFile(file, 'utf8')) || '(arquivo vazio)');
     }
 
     if (name === 'listar_arquivos') {
       const dir = await safePath(getString(args, 'pasta', '.'));
-      const entries = await fs.readdir(dir, { withFileTypes: true });
-      return entries.filter((entry) => !entry.name.startsWith('.'))
-        .slice(0, 200)
-        .map((entry) => `${entry.isDirectory() ? '[DIR]' : '[ARQ]'} ${entry.name}`)
-        .join('\n') || '(pasta vazia)';
+      const entries: string[] = [];
+      const directory = await fs.opendir(dir);
+      for await (const entry of directory) {
+        if (entry.name.startsWith('.') || ['node_modules', 'dist', 'build', '__pycache__', '.cache'].includes(entry.name)) continue;
+        entries.push(`${entry.isDirectory() ? '[DIR]' : '[ARQ]'} ${entry.name}`);
+        if (entries.length >= 200) break;
+      }
+      return entries.join('\n') || '(pasta vazia)';
     }
 
     if (name === 'procurar_arquivos') {
@@ -129,11 +169,13 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
       const start = await safePath(getString(args, 'pasta', '.'));
       const results: string[] = [];
       const pending = [{ dir: start, depth: 0 }];
-      while (pending.length && results.length < 60) {
+      let visited = 0;
+      while (pending.length && results.length < 60 && visited < 10_000) {
         const current = pending.pop()!;
-        const entries = await fs.readdir(current.dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.name.startsWith('.')) continue;
+        const directory = await fs.opendir(current.dir);
+        for await (const entry of directory) {
+          if (entry.name.startsWith('.') || ['node_modules', 'dist', 'build', '__pycache__', '.cache'].includes(entry.name)) continue;
+          visited += 1;
           const entryPath = path.join(current.dir, entry.name);
           const relative = path.relative(root, entryPath);
           if (entry.name.toLocaleLowerCase().includes(term)) results.push(`${entry.isDirectory() ? '[DIR]' : '[ARQ]'} ${relative}`);
@@ -141,7 +183,8 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
           if (results.length >= 60) break;
         }
       }
-      return results.join('\n') || 'Nenhum resultado encontrado.';
+      const suffix = visited >= 10_000 ? '\n... (busca limitada a 10.000 itens).' : '';
+      return results.length ? results.join('\n') + suffix : visited >= 10_000 ? 'Busca interrompida após 10.000 itens sem resultados.' : 'Nenhum resultado encontrado.';
     }
     return 'Ferramenta desconhecida.';
   } catch (error) {
@@ -156,6 +199,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     tools: declarations.map(({ name }) => name),
     models: availableModels,
     defaultModel,
+    defaultMode: 'auto',
     workspace: root,
   });
 });
@@ -186,14 +230,16 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     res.status(400).json({ error: `A mensagem deve ter entre 1 e ${maxMessageLength} caracteres.` });
     return;
   }
-  if (/(AIza[0-9A-Za-z_-]{30,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})/.test(message)) {
+  if (secretInputPattern.test(message)) {
     res.status(400).json({ error: 'A mensagem parece conter uma chave de API. Remova o segredo antes de enviar.' });
     return;
   }
-  const model = typeof requestedModel === 'string' && availableModels.some(({ id }) => id === requestedModel)
-    ? requestedModel
-    : typeof requestedModel === 'undefined' ? defaultModel : null;
-  if (!model) {
+  const autoMode = requestedModel === undefined || requestedModel === 'auto';
+  const model = autoMode
+    ? modelForEffort(classifyEffort(message))
+    : typeof requestedModel === 'string' && availableModels.some(({ id }) => id === requestedModel) ? requestedModel : null;
+  const conversationMode = autoMode ? 'auto' : model;
+  if (!model || !conversationMode) {
     res.status(400).json({ error: 'Modelo inválido. Escolha um modelo disponível no seletor.' });
     return;
   }
@@ -201,12 +247,12 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   if (isSimpleListRequest(message)) {
     const output = `Conteúdo de ${root}:\n${await executeTool('listar_arquivos', { pasta: '.' })}`;
     const previous = conversations.get(sessionId);
-    const history = previous?.model === model
+    const history = previous?.model === conversationMode
       ? previous.contents
       : historyAsContents(requestedHistory);
     const contents = [...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }];
-    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model });
-    res.json({ text: output, tools: ['listar_arquivos'], model, local: true });
+    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model: conversationMode });
+    res.json({ text: output, tools: ['listar_arquivos'], model, local: true, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
     return;
   }
   const navigationPath = extractWorkspaceNavigation(message);
@@ -226,10 +272,10 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       }
     }
     const previous = conversations.get(sessionId);
-    const history = previous?.model === model ? previous.contents : historyAsContents(requestedHistory);
+    const history = previous?.model === conversationMode ? previous.contents : historyAsContents(requestedHistory);
     const contents = [...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }];
-    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model });
-    res.json({ text: output, tools: [], model, local: true, workspace });
+    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model: conversationMode });
+    res.json({ text: output, tools: [], model, local: true, workspace, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
     return;
   }
   if (!process.env.GEMINI_API_KEY) {
@@ -242,19 +288,23 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     const now = Date.now();
     const plainHistory = historyAsContents(requestedHistory);
     const previousState = conversations.get(sessionId);
-    const state = previousState && previousState.model === model
+    const state = previousState && previousState.model === conversationMode
       ? previousState
-      : { contents: plainHistory, updatedAt: now, model };
+      : { contents: plainHistory, updatedAt: now, model: conversationMode };
     const contents: Content[] = [...state.contents, { role: 'user', parts: [{ text: message }] }];
     let responseText = '';
     const usedTools: string[] = [];
     for (let turn = 0; turn < 6; turn += 1) {
+      const effort = classifyEffort(message);
+      const thinkingLevel = effort === 'high' ? ThinkingLevel.HIGH : effort === 'medium' ? ThinkingLevel.MEDIUM : model === 'gemini-3.8-flash' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
       const response = await ai.models.generateContent({
         model,
         contents,
         config: {
           systemInstruction: 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo.',
           tools: [{ functionDeclarations: declarations }],
+          maxOutputTokens: effort === 'high' ? 8192 : effort === 'medium' ? 4096 : 2048,
+          thinkingConfig: { thinkingLevel },
         },
       });
       const candidate = response.candidates?.[0]?.content;
@@ -292,9 +342,9 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
     state.contents = contents;
     state.updatedAt = Date.now();
-    state.model = model;
+    state.model = conversationMode;
     conversations.set(sessionId, state);
-    res.json({ text: responseText, tools: usedTools });
+    res.json({ text: responseText, tools: usedTools, model, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Falha ao consultar o Gemini.';
     res.status(502).json({ error: message.slice(0, 500) });

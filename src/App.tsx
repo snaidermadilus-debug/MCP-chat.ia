@@ -1,13 +1,13 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Bot, LoaderCircle, Plus, Wrench } from 'lucide-react';
 
-type Message = { role: 'user' | 'model'; text: string; tools?: string[] };
+type Message = { role: 'user' | 'model'; text: string; tools?: string[]; routing?: string };
 type ModelOption = { id: string; label: string };
-type Health = { ok: boolean; configured: boolean; tools: string[]; models: ModelOption[]; defaultModel: string; workspace: string };
+type Health = { ok: boolean; configured: boolean; tools: string[]; models: ModelOption[]; defaultModel: string; defaultMode?: string; workspace: string };
 const STORAGE_KEY = 'tuxassist:conversation:v1';
 const SESSION_KEY = 'tuxassist:session:v1';
 const MODEL_KEY = 'tuxassist:model:v1';
-const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_MODEL = 'auto';
 
 function readModel(): string {
   try { return localStorage.getItem(MODEL_KEY) || FALLBACK_MODEL; } catch { return FALLBACK_MODEL; }
@@ -70,8 +70,8 @@ export default function App() {
         setHealth(data);
         setWorkspaceInput(data.workspace);
         const saved = readModel();
-        const valid = data.models.some(({ id }) => id === saved);
-        const nextModel = valid ? saved : data.defaultModel;
+        const valid = saved === 'auto' || data.models.some(({ id }) => id === saved);
+        const nextModel = valid ? saved : (data.defaultMode || 'auto');
         setSelectedModel(nextModel);
         try { localStorage.setItem(MODEL_KEY, nextModel); } catch { /* Storage is optional. */ }
       })
@@ -156,13 +156,14 @@ export default function App() {
           history: history.map(({ role, text: messageText }) => ({ role, text: messageText })),
         }),
       });
-      const payload = await response.json() as { text?: string; tools?: string[]; error?: string; workspace?: string };
+      const payload = await response.json() as { text?: string; tools?: string[]; error?: string; workspace?: string; model?: string; effort?: string; complexity?: string; mode?: string };
       if (!response.ok) throw new Error(payload.error || 'Erro ao consultar o assistente.');
       if (payload.workspace) {
         setWorkspaceInput(payload.workspace);
         setHealth((current) => current ? { ...current, workspace: payload.workspace! } : current);
       }
-      setMessages([...next, { role: 'model', text: payload.text || 'Sem resposta.', tools: payload.tools }]);
+      const routing = payload.model ? `${payload.mode === 'auto' ? 'AUTO' : 'FIXO'} · ${payload.effort || 'auto'} · ${payload.model}` : undefined;
+      setMessages([...next, { role: 'model', text: payload.text || 'Sem resposta.', tools: payload.tools, routing }]);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : 'Falha de comunicação com o backend.';
       setError(/429|quota|resource_exhausted/i.test(message)
@@ -178,12 +179,13 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <div className="brand-mark"><Bot size={21} /></div>
-        <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local · v2.7.5</span></div>
+        <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local · v2.8.0</span></div>
         <button className="new-chat" onClick={startNewConversation} type="button">Nova conversa</button>
         <label className="model-picker">
           <span>Modelo</span>
           <select aria-label="Modelo Gemini" value={selectedModel} onChange={(event) => changeModel(event.target.value)}>
-            {(health?.models || [{ id: FALLBACK_MODEL, label: 'Gemini 3.5 Flash-Lite · econômico' }]).map(({ id, label }) => (
+            <option value="auto">AUTO · esforço e modelo</option>
+            {(health?.models || [{ id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite · econômico' }]).map(({ id, label }) => (
               <option key={id} value={id}>{label}</option>
             ))}
           </select>
@@ -197,7 +199,7 @@ export default function App() {
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-icon"><Bot size={27} /></div>
-            <p className="eyebrow">TUXASSIST · {selectedModel.toUpperCase()}</p>
+            <p className="eyebrow">TUXASSIST · {selectedModel === 'auto' ? 'AUTO' : selectedModel.toUpperCase()}</p>
             <h1>Como posso ajudar?</h1>
             <p className="welcome-note">Pergunte sobre seus arquivos. Pedidos simples de ls são atendidos localmente; também posso procurar e ler itens da pasta selecionada.</p>
             <div className="suggestions">
@@ -214,6 +216,7 @@ export default function App() {
                 <div className="message-body">
                   <div className="message-label">{message.role === 'user' ? 'Você' : 'TuxAssist'}</div>
                   <div className="message-text">{message.text}</div>
+                  {message.routing && <div className="routing-note">{message.routing}</div>}
                   {!!message.tools?.length && (
                     <div className="tool-list"><Wrench size={13} /> Consultou: {message.tools.join(', ')}</div>
                   )}
