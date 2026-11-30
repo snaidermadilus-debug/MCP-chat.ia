@@ -2,9 +2,16 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Bot, LoaderCircle, Plus, Wrench } from 'lucide-react';
 
 type Message = { role: 'user' | 'model'; text: string; tools?: string[] };
-type Health = { ok: boolean; configured: boolean; tools: string[] };
+type ModelOption = { id: string; label: string };
+type Health = { ok: boolean; configured: boolean; tools: string[]; models: ModelOption[]; defaultModel: string; workspace: string };
 const STORAGE_KEY = 'tuxassist:conversation:v1';
 const SESSION_KEY = 'tuxassist:session:v1';
+const MODEL_KEY = 'tuxassist:model:v1';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function readModel(): string {
+  try { return localStorage.getItem(MODEL_KEY) || FALLBACK_MODEL; } catch { return FALLBACK_MODEL; }
+}
 
 function makeSessionId(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
@@ -45,6 +52,10 @@ export default function App() {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
+  const [selectedModel, setSelectedModel] = useState(readModel);
+  const [workspaceInput, setWorkspaceInput] = useState('');
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState('');
   const [error, setError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
   const sessionId = useRef(readSessionId());
@@ -55,7 +66,15 @@ export default function App() {
         if (!response.ok) throw new Error('Não foi possível conectar ao servidor.');
         return response.json() as Promise<Health>;
       })
-      .then(setHealth)
+      .then((data) => {
+        setHealth(data);
+        setWorkspaceInput(data.workspace);
+        const saved = readModel();
+        const valid = data.models.some(({ id }) => id === saved);
+        const nextModel = valid ? saved : data.defaultModel;
+        setSelectedModel(nextModel);
+        try { localStorage.setItem(MODEL_KEY, nextModel); } catch { /* Storage is optional. */ }
+      })
       .catch(() => setError('Backend indisponível. Inicie o servidor com `npm start`.'));
   }, []);
 
@@ -84,11 +103,44 @@ export default function App() {
     } catch { /* Storage is optional. */ }
   }
 
+  function changeModel(model: string) {
+    setSelectedModel(model);
+    setError('');
+    try { localStorage.setItem(MODEL_KEY, model); } catch { /* Storage is optional. */ }
+  }
+
+  async function saveWorkspace(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const path = workspaceInput.trim();
+    if (!path || workspaceBusy) return;
+    setWorkspaceBusy(true);
+    setError('');
+    setWorkspaceNotice('');
+    try {
+      const response = await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      const payload = await response.json() as { workspace?: string; error?: string };
+      if (!response.ok || !payload.workspace) throw new Error(payload.error || 'Não foi possível salvar essa pasta.');
+      setWorkspaceInput(payload.workspace);
+      setHealth((current) => current ? { ...current, workspace: payload.workspace! } : current);
+      setWorkspaceNotice('Pasta salva para as próximas sessões.');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Falha ao salvar a pasta.');
+    } finally {
+      setWorkspaceBusy(false);
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = input.trim();
     if (!text || loading) return;
-    const next = [...messages, { role: 'user' as const, text }];
+    const retryingLastMessage = messages.at(-1)?.role === 'user' && messages.at(-1)?.text === text;
+    const history = retryingLastMessage ? messages.slice(0, -1) : messages;
+    const next = retryingLastMessage ? messages : [...messages, { role: 'user' as const, text }];
     setMessages(next);
     setInput('');
     setError('');
@@ -97,13 +149,26 @@ export default function App() {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessionId.current, message: text }),
+        body: JSON.stringify({
+          sessionId: sessionId.current,
+          message: text,
+          model: selectedModel,
+          history: history.map(({ role, text: messageText }) => ({ role, text: messageText })),
+        }),
       });
-      const payload = await response.json() as { text?: string; tools?: string[]; error?: string };
+      const payload = await response.json() as { text?: string; tools?: string[]; error?: string; workspace?: string };
       if (!response.ok) throw new Error(payload.error || 'Erro ao consultar o assistente.');
+      if (payload.workspace) {
+        setWorkspaceInput(payload.workspace);
+        setHealth((current) => current ? { ...current, workspace: payload.workspace! } : current);
+      }
       setMessages([...next, { role: 'model', text: payload.text || 'Sem resposta.', tools: payload.tools }]);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Falha de comunicação com o backend.');
+      const message = cause instanceof Error ? cause.message : 'Falha de comunicação com o backend.';
+      setError(/429|quota|resource_exhausted/i.test(message)
+        ? `${message} Você pode trocar o modelo no seletor acima e tentar novamente.`
+        : message);
+      setInput(text);
     } finally {
       setLoading(false);
     }
@@ -113,8 +178,16 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <div className="brand-mark"><Bot size={21} /></div>
-        <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local</span></div>
+        <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local · v2.7.5</span></div>
         <button className="new-chat" onClick={startNewConversation} type="button">Nova conversa</button>
+        <label className="model-picker">
+          <span>Modelo</span>
+          <select aria-label="Modelo Gemini" value={selectedModel} onChange={(event) => changeModel(event.target.value)}>
+            {(health?.models || [{ id: FALLBACK_MODEL, label: 'Gemini 3.5 Flash-Lite · econômico' }]).map(({ id, label }) => (
+              <option key={id} value={id}>{label}</option>
+            ))}
+          </select>
+        </label>
         <div className={`connection ${health?.configured ? 'online' : ''}`}>
           <i />{health?.configured ? 'Gemini conectado' : health ? 'Chave Gemini ausente' : 'Conectando'}
         </div>
@@ -124,9 +197,9 @@ export default function App() {
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-icon"><Bot size={27} /></div>
-            <p className="eyebrow">TUXASSIST · GEMINI</p>
+            <p className="eyebrow">TUXASSIST · {selectedModel.toUpperCase()}</p>
             <h1>Como posso ajudar?</h1>
-            <p className="welcome-note">Pergunte sobre seu projeto. Posso listar, procurar e ler arquivos na raiz permitida.</p>
+            <p className="welcome-note">Pergunte sobre seus arquivos. Pedidos simples de ls são atendidos localmente; também posso procurar e ler itens da pasta selecionada.</p>
             <div className="suggestions">
               {['Liste os arquivos deste projeto', 'Procure onde a API é chamada', 'Leia o package.json'].map((suggestion) => (
                 <button key={suggestion} onClick={() => setInput(suggestion)}>{suggestion}</button>
@@ -154,6 +227,25 @@ export default function App() {
       </section>
 
       <footer className="composer-wrap">
+        <details className="workspace-settings">
+          <summary>Pasta de trabalho: {health?.workspace || 'carregando…'}</summary>
+          <form className="workspace-form" onSubmit={saveWorkspace}>
+            <label htmlFor="workspace-path">Pasta usada para listar, procurar e ler arquivos</label>
+            <div>
+              <input
+                id="workspace-path"
+                value={workspaceInput}
+                onChange={(event) => setWorkspaceInput(event.target.value)}
+                placeholder="/data/data/com.termux/files/home"
+                autoComplete="off"
+              />
+              <button type="submit" disabled={workspaceBusy || !workspaceInput.trim()}>
+                {workspaceBusy ? 'Salvando…' : 'Salvar pasta'}
+              </button>
+            </div>
+            {workspaceNotice && <small role="status">{workspaceNotice}</small>}
+          </form>
+        </details>
         {error && <div className="error-banner" role="alert">{error}</div>}
         {health && !health.configured && <div className="setup-note">Configure <code>GEMINI_API_KEY</code> no arquivo <code>.env</code> do servidor.</div>}
         <form className="composer" onSubmit={submit}>

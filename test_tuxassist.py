@@ -1,14 +1,19 @@
-"""test_tuxassist.py — Bateria completa de testes automatizados para o TuxAssist v2.2."""
+"""test_tuxassist.py — Bateria completa de testes automatizados para o TuxAssist v2.7.5."""
 import os
 import sys
 import tempfile
 import asyncio
 import json
+import io
+import time
+from unittest.mock import patch
 
 # Importa módulos a testar
 import servidor_mcp
 import cofre
 import chat
+import chatgpt_auth
+import codex_engine
 
 def testar_mcp_ferramentas():
     print("🧪 Testando Ferramentas MCP (servidor_mcp.py)...")
@@ -20,8 +25,13 @@ def testar_mcp_ferramentas():
 
     # 2. Testar pasta vazia
     with tempfile.TemporaryDirectory() as temp_dir:
-        res_vazia = servidor_mcp.listar_arquivos(temp_dir)
-        assert "vazia" in res_vazia.lower(), f"Falha pasta vazia: {res_vazia}"
+        cwd_original = os.getcwd()
+        try:
+            os.chdir(temp_dir)
+            res_vazia = servidor_mcp.listar_arquivos(".")
+            assert "vazia" in res_vazia.lower(), f"Falha pasta vazia: {res_vazia}"
+        finally:
+            os.chdir(cwd_original)
         print("  ✔ Teste 7 (Pasta vazia): PASSOU")
 
     # 3. Testar pasta inexistente
@@ -35,8 +45,13 @@ def testar_mcp_ferramentas():
         temp_path = tf.name
 
     try:
-        res_ler = servidor_mcp.ler_arquivo(temp_path)
-        assert "Conteúdo de teste TuxAssist 2.2" in res_ler, f"Falha ler_arquivo: {res_ler}"
+        cwd_original = os.getcwd()
+        try:
+            os.chdir(os.path.dirname(temp_path))
+            res_ler = servidor_mcp.ler_arquivo(os.path.basename(temp_path))
+            assert "Conteúdo de teste TuxAssist 2.2" in res_ler, f"Falha ler_arquivo: {res_ler}"
+        finally:
+            os.chdir(cwd_original)
         print("  ✔ Teste 9 (Leitura de arquivo): PASSOU")
 
         # Testar ler arquivo inexistente
@@ -85,6 +100,334 @@ def testar_tamanhos_e_mensagens():
     print("  ✔ Teste de Redação de Segredos: PASSOU")
 
 
+def testar_auto_modelo_e_esforco():
+    print("🧪 Testando classificação e seleção automática de modelos...")
+    assert chat.classificar_complexidade("oi, tudo bem?") == "baixo"
+    assert chat.classificar_complexidade("Explique como funciona DNS") == "medio"
+    assert chat.classificar_complexidade("Implemente uma correção para este bug no código") == "alto"
+    assert chat.classificar_complexidade("Faça uma análise desta causa") == "alto"
+    assert chat.perfil_auto("gemini", "oi") == (
+        "baixo", "gemini-3.5-flash-lite", "minimal"
+    )
+    assert chat.perfil_auto("gemini", "implemente código") == (
+        "alto", "gemini-3.8-flash", "high"
+    )
+    assert chat.perfil_auto("groq", "explique DNS")[1] == "openai/gpt-oss-20b"
+    assert chat.perfil_auto("groq", "corrija o bug")[1] == "openai/gpt-oss-120b"
+    assert chat.perfil_auto("openai", "oi")[1] == "gpt-6-luna"
+    assert chat.perfil_auto("openai", "analise o projeto")[1] == "gpt-6.2-sol"
+    print("  ✔ Nível e modelo se ajustam à complexidade: PASSOU")
+
+
+def testar_conversao_responses_api():
+    instrucoes, entrada = chat._converter_historico_responses([
+        {"role": "system", "content": "instruções"},
+        {"role": "user", "content": "liste arquivos"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "function": {"name": "listar_arquivos", "arguments": "{}"}
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "arquivo.txt"},
+    ])
+    assert instrucoes == "instruções"
+    assert entrada[0] == {"role": "user", "content": "liste arquivos"}
+    assert entrada[1]["type"] == "function_call"
+    assert entrada[2] == {
+        "type": "function_call_output", "call_id": "call-1", "output": "arquivo.txt"
+    }
+    print("  ✔ Histórico de ferramentas mantém o formato Responses: PASSOU")
+
+    eventos = [
+        {"type": "response.output_text.delta", "delta": "Vou consultar."},
+        {"type": "response.output_item.done", "item": {
+            "type": "function_call", "id": "fc-1", "call_id": "call-1",
+            "name": "listar_arquivos", "arguments": "{\"pasta\":\".\"}",
+        }},
+        {"type": "response.completed", "response": {"output": []}},
+    ]
+    stream = b"".join(b"data: " + json.dumps(evento).encode() + b"\n\n" for evento in eventos)
+    with patch("chat.urllib.request.urlopen", return_value=io.BytesIO(stream)) as urlopen:
+        texto, chamadas = asyncio.run(chat.chamar_openai_responses_stream(
+            "test-key", "gpt-6-luna", [
+                {"role": "system", "content": "instruções"},
+                {"role": "user", "content": "liste arquivos"},
+            ],
+            [{"type": "function", "function": {
+                "name": "listar_arquivos", "description": "Lista", "parameters": {"type": "object"}
+            }}],
+        ))
+    assert texto == "Vou consultar."
+    assert chamadas[0]["id"] == "call-1"
+    assert chamadas[0]["function"]["name"] == "listar_arquivos"
+    payload = json.loads(urlopen.call_args.args[0].data)
+    assert payload["reasoning"]["effort"] == "low"
+    assert payload["store"] is False
+    assert payload["tools"][0]["name"] == "listar_arquivos"
+    print("  ✔ Streaming Responses recupera texto e tool calls: PASSOU")
+
+
+def testar_comandos_ls_diretos():
+    print("🧪 Testando atalhos locais para ls...")
+    assert chat.argumentos_ls_direto("ls") == ["ls"]
+    assert chat.argumentos_ls_direto('ls -la "Nmap.ip"') == ["ls", "-la", "Nmap.ip"]
+    assert chat.argumentos_ls_direto("ls; rm -rf /") is None
+    assert chat.argumentos_ls_direto("por favor rode ls") is None
+    print("  ✔ ls é reconhecido sem aceitar sintaxe de shell: PASSOU")
+
+
+def testar_intencao_entrar_pasta():
+    print("🧪 Testando interpretação de pedidos para entrar em pastas...")
+    assert chat.extrair_pedido_navegacao(
+        "Entrar nessa pasta aí pra mim. Nmap.ip"
+    ) == "Nmap.ip"
+    assert chat.extrair_pedido_navegacao("entra na pasta Nmap.ip.") == "Nmap.ip."
+    assert chat.extrair_pedido_navegacao("entrar nessa pasta") == ""
+    assert chat.extrair_pedido_navegacao("analise a pasta Nmap.ip") is None
+    print("  ✔ Pedidos de navegação reconhecidos sem confundir com análise: PASSOU")
+
+
+def testar_permissoes():
+    print("🧪 Testando níveis de permissão e classificação de comandos...")
+    with tempfile.TemporaryDirectory() as pasta:
+        assert chat.classificar_comando_shell("ls", pasta) == "leitura"
+        assert chat.classificar_comando_shell("ls -la", pasta) == "leitura"
+        assert chat.classificar_comando_shell("ls /", pasta) == "importante"
+        assert chat.classificar_comando_shell("cat ~/.ssh/id_ed25519", pasta) == "importante"
+        assert chat.classificar_comando_shell("printenv", pasta) == "importante"
+        assert chat.classificar_comando_shell("find / -name id_ed25519", pasta) == "importante"
+        assert chat.classificar_comando_shell("git -C /tmp status", pasta) == "importante"
+        assert chat.classificar_comando_shell("cp /etc/passwd copia", pasta) == "importante"
+        assert chat.classificar_comando_shell("mkdir nova", pasta) == "rotina"
+        assert chat.classificar_comando_shell("rm -rf nova", pasta) == "destrutiva"
+        assert chat.classificar_comando_shell("python script.py", pasta) == "importante"
+        assert chat.classificar_comando_shell("echo oi > novo.txt", pasta) == "rotina"
+        with open(os.path.join(pasta, "existente.txt"), "w", encoding="utf-8") as f:
+            f.write("x")
+        assert chat.classificar_comando_shell("echo oi > existente.txt", pasta) == "importante"
+    assert not chat.precisa_confirmacao("restrita", "leitura")
+    assert not chat.precisa_confirmacao("media", "rotina")
+    assert chat.precisa_confirmacao("restrita", "rotina")
+    assert chat.precisa_confirmacao("media", "destrutiva")
+    assert chat.precisa_confirmacao("restrita", "importante")
+    assert not chat.precisa_confirmacao("total", "destrutiva")
+    assert chat.classificar_acao("comando_remoto_esp32", {}) == "importante"
+
+    sessao = chat.Sessao()
+    config = {}
+    with patch("chat.salvar_config") as salvar:
+        chat.configurar_permissao(sessao, config, "restrita")
+        salvar.assert_not_called()
+        assert "nivel_permissao" not in config
+        chat.configurar_permissao(sessao, config, "media", permanente=True)
+        salvar.assert_called_once_with(config)
+        assert config["nivel_permissao"] == "media"
+    print("  ✔ Leitura, rotinas, ações importantes, destrutivas e persistência: PASSOU")
+
+    with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as externo:
+        arquivo = os.path.join(externo, "segredo.txt")
+        with open(arquivo, "w", encoding="utf-8") as f:
+            f.write("fora")
+        cwd_original = os.getcwd()
+        try:
+            os.chdir(workspace)
+            assert "fora da pasta de trabalho" in servidor_mcp.ler_arquivo(arquivo).lower()
+            assert "fora da pasta de trabalho" in servidor_mcp.listar_arquivos(externo).lower()
+            assert "fora da pasta de trabalho" in servidor_mcp.procurar_arquivos("segredo", externo).lower()
+            link = os.path.join(workspace, "atalho")
+            os.symlink(externo, link)
+            assert "fora da pasta de trabalho" in servidor_mcp.listar_arquivos(link).lower()
+        finally:
+            os.chdir(cwd_original)
+    print("  ✔ Ferramentas de leitura bloqueiam caminhos e links fora da pasta: PASSOU")
+
+
+def testar_menu_permissao_com_setas():
+    print("🧪 Testando seleção navegável de permissões...")
+    class TerminalFake:
+        def isatty(self):
+            return True
+    valores = [("uma_vez", "Sim, apenas esta ação"), ("nao", "Não")]
+    with patch.object(chat.sys, "stdin", TerminalFake()), \
+         patch.object(chat.sys, "stdout", TerminalFake()), \
+         patch.object(chat, "radiolist_dialog") as dialog:
+        dialog.return_value.run.return_value = "nao"
+        async def selecionar_dentro_do_event_loop():
+            return chat.selecionar_opcao_terminal("Autorizar", "Teste", valores, "uma_vez")
+        escolha = asyncio.run(selecionar_dentro_do_event_loop())
+        assert escolha == "nao"
+        dialog.return_value.run.assert_called_once_with(in_thread=True)
+    with patch("builtins.input", return_value="2"), patch.object(chat.sys, "stdin", io.StringIO("")), \
+         patch.object(chat.sys, "stdout", io.StringIO()):
+        escolha = chat.selecionar_opcao_terminal("Autorizar", "Teste", valores, "uma_vez")
+        assert escolha == "nao"
+    print("  ✔ Setas/Enter no terminal e fallback numérico: PASSOU")
+
+
+def testar_login_chatgpt_local():
+    print("🧪 Testando OAuth local ChatGPT e renovação protegida...")
+    verifier, challenge = chatgpt_auth.gerar_pkce()
+    import base64
+    import hashlib
+    assert len(verifier) >= 43
+    assert challenge == base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+    modelos = [
+        {"slug": "gpt-6.2-sol", "display_name": "GPT Sol", "visibility": "list"},
+        {"slug": "hidden-model", "display_name": "Oculto", "visibility": "hide"},
+    ]
+    with patch("chatgpt_auth._get_json", return_value={"models": modelos}):
+        assert chatgpt_auth.listar_modelos("fake-access-token") == [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT Sol"}
+        ]
+
+    if chatgpt_auth.rsa:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        private = chatgpt_auth.rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_numbers = private.public_key().public_numbers()
+        b64u = lambda value: base64.urlsafe_b64encode(value).decode().rstrip("=")
+        header = {"alg": "RS256", "kid": "test-kid"}
+        claims = {"iss": "https://auth.openai.com/", "aud": "oaiapp_test", "nonce": "test-nonce",
+                  "sub": "user-123", "exp": time.time() + 300}
+        signed_data = f"{b64u(json.dumps(header).encode())}.{b64u(json.dumps(claims).encode())}"
+        signature = private.sign(signed_data.encode(), padding.PKCS1v15(), hashes.SHA256())
+        token = f"{signed_data}.{b64u(signature)}"
+        jwk = {"kty": "RSA", "kid": "test-kid", "n": b64u(public_numbers.n.to_bytes((public_numbers.n.bit_length()+7)//8, 'big')),
+               "e": b64u(public_numbers.e.to_bytes((public_numbers.e.bit_length()+7)//8, 'big'))}
+        discovery = {"issuer": "https://auth.openai.com", "jwks_uri": "https://auth.openai.com/test-jwks"}
+        with patch("chatgpt_auth._get_json", return_value={"keys": [jwk]}):
+            assert chatgpt_auth.validar_id_token(token, "test-nonce", "oaiapp_test", discovery)["sub"] == "user-123"
+            try:
+                chatgpt_auth.validar_id_token(token, "wrong-nonce", "oaiapp_test", discovery)
+                raise AssertionError("ID token com nonce errado foi aceito")
+            except chatgpt_auth.ChatGPTAuthError:
+                pass
+
+    assert chat.perfil_auto("openai", "oi")[1] != ""  # continua com fallback sem login
+    anteriores = chat.MODELOS_OPENAI_DISPONIVEIS
+    chat.MODELOS_OPENAI_DISPONIVEIS = [{"slug": "gpt-6.2-sol"}, {"slug": "gpt-6-luna"}]
+    try:
+        assert chat.perfil_auto("openai", "oi")[1] == "gpt-6-luna"
+        assert chat.perfil_auto("openai", "implemente um programa")[1] == "gpt-6.2-sol"
+    finally:
+        chat.MODELOS_OPENAI_DISPONIVEIS = anteriores
+
+    with patch("chat.os.system"), patch("chat.banner"), patch("chat.salvar_config") as salvar, \
+         patch("builtins.input", side_effect=["1"]):
+        provider, credential, selected = chat.setup_ia({
+            "provedor_atual": "gemini", "modelo_atual": "gemini-3.8-flash",
+            "gemini_key": "chave-ja-salva", "_origem": {"gemini": "cofre"},
+        })
+        assert (provider, credential, selected) == ("gemini", "chave-ja-salva", "gemini-3.8-flash")
+        salvar.assert_called_once()
+
+    with patch("chat.os.system"), patch("chat.banner"), patch("chat.salvar_config") as salvar, \
+         patch("builtins.input", side_effect=["1", "1"]):
+        config = {"provedor_atual": "gemini", "modelo_atual": "gpt-6-luna", "gemini_key": "chave-ja-salva"}
+        provider, credential, selected = chat.setup_ia(config)
+        assert (provider, credential, selected) == ("gemini", "chave-ja-salva", "gemini-3.8-flash")
+        assert config["modelo_atual"] == "gemini-3.8-flash"
+        salvar.assert_called_once()
+
+    with patch("chat.os.system"), patch("chat.banner"), patch("chat.salvar_config") as salvar, \
+         patch("builtins.input", side_effect=["1", "1"]):
+        provider, credential, selected = chat.setup_ia({"gemini_key": "chave-legada"})
+        assert (provider, credential, selected) == ("gemini", "chave-legada", "gemini-3.8-flash")
+        salvar.assert_called_once()
+    modelos_antes_login = chat.MODELOS_OPENAI_DISPONIVEIS
+    with patch("chat.os.system"), patch("chat.banner"), \
+         patch("chat._conectar_codex", return_value=(
+             {"type": "chatgpt", "planType": "free", "email": "user@example.test"},
+             [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "efforts": ["low", "medium"]}],
+         )), \
+         patch("chat.salvar_config"), patch("chat.ler_chave", side_effect=AssertionError("não deve pedir API key")), \
+         patch("builtins.input", side_effect=["3", "1"]):
+        provider, credential, selected = chat.setup_ia({"_cofre": "vazio"}, mudar_agora=True)
+        assert (provider, selected) == ("openai", "gpt-6-luna")
+        assert credential == "codex_app_server"
+    chat.MODELOS_OPENAI_DISPONIVEIS = modelos_antes_login
+
+    with tempfile.TemporaryDirectory() as pasta:
+        auth_path = os.path.join(pasta, "auth.json")
+        config_dir = os.path.join(pasta, "config")
+        credencial = {
+            "client_id": "oaiapp_test", "access_token": "expired", "refresh_token": "refresh-old",
+            "expires_at": 1, "scopes": ["chatgpt.tokens.use.direct"],
+        }
+        with patch.object(chatgpt_auth, "AUTH_FILE", auth_path), \
+             patch.object(chatgpt_auth, "CONFIG_DIR", config_dir), \
+             patch.object(chatgpt_auth, "_post_form", return_value={
+                 "access_token": "fresh", "refresh_token": "refresh-new", "expires_in": 3600,
+             }) as refresh:
+            chatgpt_auth._salvar(credencial)
+            assert chatgpt_auth.obter_access_token() == "fresh"
+            refresh.assert_called_once()
+            with open(auth_path, encoding="utf-8") as arquivo:
+                salvo = json.load(arquivo)
+            assert salvo["refresh_token"] == "refresh-new"
+            assert os.stat(auth_path).st_mode & 0o777 == 0o600
+
+    # Simula o caso real: a troca do código inicial devolve invalid_grant.
+    # O código deve ser descartado e o segundo navegador usar o client_id emitido.
+    import threading
+    import urllib.parse
+    import urllib.request
+    with tempfile.TemporaryDirectory() as pasta:
+        auth_path = os.path.join(pasta, "auth.json")
+        config_dir = os.path.join(pasta, "config")
+        callback_threads = []
+        authorization_params = []
+
+        def simular_navegador(url):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            authorization_params.append(params)
+            callback = {
+                "code": [f"one-time-code-{len(authorization_params)}"],
+                "state": params["state"],
+            }
+            if params["client_id"][0] == "dynamic_agent_client":
+                callback["client_id"] = ["oaiapp_test_retry"]
+            query = urllib.parse.urlencode(callback, doseq=True)
+
+            def devolver_callback():
+                try:
+                    urllib.request.urlopen(params["redirect_uri"][0] + "?" + query, timeout=5).close()
+                except Exception:
+                    pass
+
+            worker = threading.Thread(target=devolver_callback, daemon=True)
+            callback_threads.append(worker)
+            worker.start()
+            return True
+
+        respostas = [
+            chatgpt_auth.ChatGPTAuthError('OpenAI recusou a autenticação (HTTP 400): {"error":"invalid_grant"}'),
+            {"access_token": "login-access", "refresh_token": "login-refresh", "expires_in": 3600,
+             "scope": chatgpt_auth.SCOPE},
+        ]
+
+        def trocar_codigo(_url, _values):
+            resposta = respostas.pop(0)
+            if isinstance(resposta, Exception):
+                raise resposta
+            return resposta
+
+        with patch.object(chatgpt_auth, "AUTH_FILE", auth_path), \
+             patch.object(chatgpt_auth, "CONFIG_DIR", config_dir), \
+             patch.object(chatgpt_auth, "_abrir_navegador", side_effect=simular_navegador), \
+             patch.object(chatgpt_auth, "_post_form", side_effect=trocar_codigo) as troca, \
+             patch.object(chatgpt_auth, "_get_json", return_value={"issuer": "https://auth.openai.com"}), \
+             patch.object(chatgpt_auth, "validar_id_token", return_value={"sub": "user-123", "email": "user@example.test"}):
+            credencial = chatgpt_auth.iniciar_login()
+        for worker in callback_threads:
+            worker.join(timeout=5)
+        assert len(authorization_params) == 2
+        assert authorization_params[0]["client_id"] == ["dynamic_agent_client"]
+        assert authorization_params[1]["client_id"] == ["oaiapp_test_retry"]
+        assert troca.call_count == 2
+        assert credencial["client_id"] == "oaiapp_test_retry"
+    print("  ✔ PKCE, modelos da conta e refresh token com permissão 0600: PASSOU")
+
+
 def testar_rate_limit_parser():
     print("🧪 Testando Parser de HTTP 429 e Wait Time...")
     err_body = "Rate limit reached for model. Please try again in 4.5s."
@@ -98,12 +441,45 @@ def testar_rate_limit_parser():
     print("  ✔ Teste 11 (Simulação de HTTP 429 & Backoff): PASSOU")
 
 
+def testar_codex_tool_bridge():
+    print("🧪 Testando chamadas de ferramentas pelo Codex App Server...")
+    engine = codex_engine.CodexAppServer(executable="codex")
+    enviados = []
+    engine._send = enviados.append
+
+    async def executar(nome, argumentos):
+        assert nome == "listar_arquivos"
+        assert argumentos == {"pasta": "."}
+        return "resultado aprovado pelo TuxAssist"
+
+    asyncio.run(engine._responder_chamada_ferramenta({
+        "id": 42,
+        "params": {"tool": "listar_arquivos", "arguments": {"pasta": "."}},
+    }, executar))
+    assert enviados == [{
+        "id": 42,
+        "result": {
+            "contentItems": [{"type": "inputText", "text": "resultado aprovado pelo TuxAssist"}],
+            "success": True,
+        },
+    }]
+    print("  ✔ Resultado da ferramenta retorna ao Codex pelo executor MCP do TuxAssist: PASSOU")
+
+
 if __name__ == "__main__":
     print("==========================================")
-    print(" RUNNING TUXASSIST V2.2 SUITE DE TESTES ")
+    print(" RUNNING TUXASSIST V2.7.5 SUITE DE TESTES ")
     print("==========================================")
     testar_mcp_ferramentas()
     testar_diretorio_de_trabalho()
     testar_tamanhos_e_mensagens()
+    testar_comandos_ls_diretos()
+    testar_auto_modelo_e_esforco()
+    testar_conversao_responses_api()
+    testar_intencao_entrar_pasta()
+    testar_permissoes()
+    testar_menu_permissao_com_setas()
+    testar_login_chatgpt_local()
+    testar_codex_tool_bridge()
     testar_rate_limit_parser()
     print("\n✅ TODOS OS TESTES PASSARAM COM SUCESSO!")

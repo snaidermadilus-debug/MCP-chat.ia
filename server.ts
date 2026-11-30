@@ -1,7 +1,8 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import { GoogleGenAI, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
-import { promises as fs } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,9 +10,19 @@ type ToolArgs = Record<string, unknown>;
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
-const root = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.join(currentDir, 'dist');
+const workspaceConfigFile = path.join(currentDir, 'tuxassist_web_config.json');
+let root = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
 const maxMessageLength = 12_000;
-const conversations = new Map<string, { contents: Content[]; updatedAt: number }>();
+const conversations = new Map<string, { contents: Content[]; updatedAt: number; model: string }>();
+const availableModels = [
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash · equilibrado' },
+  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash · rápido' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite · econômico' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite · econômico' },
+] as const;
+const defaultModel = 'gemini-3.5-flash-lite';
 app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));
 
@@ -26,6 +37,39 @@ function getString(args: ToolArgs, key: string, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
 
+function isSimpleListRequest(message: string): boolean {
+  const normalized = message.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase().trim();
+  return /^(?:(?:por favor|pode|poderia)\s+)?(?:(?:faz|faca|fazer|roda|rode|executa|execute|lista|liste|listar|mostra|mostre)\s+)?(?:o\s+)?(?:comando\s+)?ls(?:\s+(?:pra mim|para mim|par mim|aqui|nessa pasta|nesta pasta|na pasta atual))?[.!?]*$/.test(normalized);
+}
+
+function extractWorkspaceNavigation(message: string): string | null {
+  const match = message.trim().match(
+    /^(?:por favor\s+)?(?:entrar|entra|entre|acessar|acesse|acessa|abrir|abra|abre|ir|vá|vai)\s+(?:(?:nessa|na|em|para a|para|à)\s+)?(?:pasta|diretório|diretorio)(?:\s+de trabalho)?(?:\s+(?:aí|ai))?(?:\s+(?:pra mim|para mim))?[\s:,.!?-]*(.*)$/i,
+  );
+  return match ? match[1].trim().replace(/[!?;,]+$/, '') : null;
+}
+
+function historyAsContents(value: unknown): Content[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-30).flatMap((item): Content[] => {
+    if (!item || typeof item !== 'object') return [];
+    const entry = item as { role?: unknown; text?: unknown };
+    if ((entry.role !== 'user' && entry.role !== 'model') || typeof entry.text !== 'string') return [];
+    return [{ role: entry.role, parts: [{ text: entry.text.slice(0, maxMessageLength) }] }];
+  });
+}
+
+function pruneConversations(now = Date.now()): void {
+  for (const [id, conversation] of conversations) {
+    if (now - conversation.updatedAt > 30 * 60 * 1000) conversations.delete(id);
+  }
+  while (conversations.size >= 100) {
+    const oldest = [...conversations.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
+    if (!oldest) break;
+    conversations.delete(oldest[0]);
+  }
+}
+
 async function safePath(input: string): Promise<string> {
   if (!input || path.isAbsolute(input)) throw new Error('Informe um caminho relativo à raiz permitida.');
   const target = path.resolve(root, input);
@@ -33,6 +77,31 @@ async function safePath(input: string): Promise<string> {
   const real = await fs.realpath(target);
   if (real !== root && !real.startsWith(`${root}${path.sep}`)) throw new Error('O caminho aponta para fora da raiz permitida.');
   return real;
+}
+
+async function setWorkspace(requestedPath: string, allowedBase?: string): Promise<string> {
+  const target = path.resolve(path.isAbsolute(requestedPath) ? requestedPath : path.join(root, requestedPath));
+  if (allowedBase && target !== allowedBase && !target.startsWith(`${allowedBase}${path.sep}`)) {
+    throw new Error('A navegação relativa só pode entrar em pastas dentro da pasta de trabalho atual.');
+  }
+  const workspace = await fs.realpath(target);
+  const stat = await fs.stat(workspace);
+  await fs.access(workspace, fsConstants.R_OK | fsConstants.X_OK);
+  if (!stat.isDirectory()) throw new Error('O caminho informado não é uma pasta.');
+  if (allowedBase && workspace !== allowedBase && !workspace.startsWith(`${allowedBase}${path.sep}`)) {
+    throw new Error('A pasta aponta para fora da pasta de trabalho atual.');
+  }
+  const temporaryFile = `${workspaceConfigFile}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporaryFile, `${JSON.stringify({ workspace }, null, 2)}\n`, { mode: 0o600 });
+    await fs.chmod(temporaryFile, 0o600);
+    await fs.rename(temporaryFile, workspaceConfigFile);
+  } catch (error) {
+    await fs.unlink(temporaryFile).catch(() => undefined);
+    throw error;
+  }
+  root = workspace;
+  return root;
 }
 
 async function executeTool(name: string, args: ToolArgs): Promise<string> {
@@ -81,11 +150,34 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
 }
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, configured: Boolean(process.env.GEMINI_API_KEY), tools: declarations.map(({ name }) => name) });
+  res.json({
+    ok: true,
+    configured: Boolean(process.env.GEMINI_API_KEY),
+    tools: declarations.map(({ name }) => name),
+    models: availableModels,
+    defaultModel,
+    workspace: root,
+  });
+});
+
+app.post('/api/workspace', async (req: Request, res: Response) => {
+  const requestedPath = req.body?.path;
+  if (typeof requestedPath !== 'string' || !path.isAbsolute(requestedPath) || requestedPath.length > 1024) {
+    res.status(400).json({ error: 'Informe o caminho absoluto de uma pasta.' });
+    return;
+  }
+  try {
+    const workspace = await setWorkspace(requestedPath);
+    res.json({ workspace });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível selecionar essa pasta.' });
+  }
 });
 
 app.post('/api/chat', async (req: Request, res: Response) => {
-  const { message, sessionId } = req.body as { message?: unknown; sessionId?: unknown };
+  const { message, sessionId, model: requestedModel, history: requestedHistory } = req.body as {
+    message?: unknown; sessionId?: unknown; model?: unknown; history?: unknown;
+  };
   if (typeof sessionId !== 'string' || !/^[0-9a-f-]{36}$/i.test(sessionId)) {
     res.status(400).json({ error: 'Identificador de conversa inválido.' });
     return;
@@ -98,6 +190,48 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'A mensagem parece conter uma chave de API. Remova o segredo antes de enviar.' });
     return;
   }
+  const model = typeof requestedModel === 'string' && availableModels.some(({ id }) => id === requestedModel)
+    ? requestedModel
+    : typeof requestedModel === 'undefined' ? defaultModel : null;
+  if (!model) {
+    res.status(400).json({ error: 'Modelo inválido. Escolha um modelo disponível no seletor.' });
+    return;
+  }
+  pruneConversations();
+  if (isSimpleListRequest(message)) {
+    const output = `Conteúdo de ${root}:\n${await executeTool('listar_arquivos', { pasta: '.' })}`;
+    const previous = conversations.get(sessionId);
+    const history = previous?.model === model
+      ? previous.contents
+      : historyAsContents(requestedHistory);
+    const contents = [...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }];
+    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model });
+    res.json({ text: output, tools: ['listar_arquivos'], model, local: true });
+    return;
+  }
+  const navigationPath = extractWorkspaceNavigation(message);
+  if (navigationPath !== null) {
+    let output: string;
+    let workspace: string | undefined;
+    if (!navigationPath.trim()) {
+      output = `Qual pasta você quer abrir? A pasta atual é ${root}.`;
+      workspace = root;
+    } else {
+      try {
+        workspace = await setWorkspace(navigationPath.trim(), root);
+        output = `Pasta de trabalho definida: ${workspace}. Vou usar essa pasta nos próximos pedidos de arquivos.`;
+      } catch (error) {
+        output = `Não consegui entrar nessa pasta: ${error instanceof Error ? error.message : 'erro desconhecido'}`;
+        workspace = root;
+      }
+    }
+    const previous = conversations.get(sessionId);
+    const history = previous?.model === model ? previous.contents : historyAsContents(requestedHistory);
+    const contents = [...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }];
+    conversations.set(sessionId, { contents: contents.slice(-80), updatedAt: Date.now(), model });
+    res.json({ text: output, tools: [], model, local: true, workspace });
+    return;
+  }
   if (!process.env.GEMINI_API_KEY) {
     res.status(503).json({ error: 'GEMINI_API_KEY não está configurada no servidor.' });
     return;
@@ -106,20 +240,17 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   try {
     const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
     const now = Date.now();
-    for (const [id, conversation] of conversations) {
-      if (now - conversation.updatedAt > 30 * 60 * 1000) conversations.delete(id);
-    }
-    if (!conversations.has(sessionId) && conversations.size >= 100) {
-      const oldest = [...conversations.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
-      if (oldest) conversations.delete(oldest[0]);
-    }
-    const state = conversations.get(sessionId) || { contents: [], updatedAt: now };
+    const plainHistory = historyAsContents(requestedHistory);
+    const previousState = conversations.get(sessionId);
+    const state = previousState && previousState.model === model
+      ? previousState
+      : { contents: plainHistory, updatedAt: now, model };
     const contents: Content[] = [...state.contents, { role: 'user', parts: [{ text: message }] }];
     let responseText = '';
     const usedTools: string[] = [];
     for (let turn = 0; turn < 6; turn += 1) {
       const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
+        model,
         contents,
         config: {
           systemInstruction: 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo.',
@@ -129,7 +260,13 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       const candidate = response.candidates?.[0]?.content;
       const calls = response.functionCalls ?? [];
       if (!calls.length) {
-        responseText = response.text || 'Não consegui gerar uma resposta.';
+        const finishReason = response.candidates?.[0]?.finishReason;
+        const blockReason = response.promptFeedback?.blockReason;
+        responseText = response.text?.trim() || (blockReason
+          ? `O Gemini bloqueou a solicitação (motivo: ${blockReason}). Reformule o pedido ou escolha outro modelo.`
+          : finishReason
+            ? `O Gemini encerrou a resposta sem texto (motivo: ${finishReason}). Tente novamente ou escolha outro modelo.`
+            : 'O Gemini não retornou texto nem uma chamada de ferramenta. Tente novamente ou escolha outro modelo.');
         if (candidate) contents.push(candidate);
         else contents.push({ role: 'model', parts: [{ text: responseText }] });
         break;
@@ -155,6 +292,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
     state.contents = contents;
     state.updatedAt = Date.now();
+    state.model = model;
     conversations.set(sessionId, state);
     res.json({ text: responseText, tools: usedTools });
   } catch (error) {
@@ -163,10 +301,24 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   }
 });
 
-const currentDir = path.dirname(fileURLToPath(import.meta.url));
-const distDir = path.join(currentDir, 'dist');
 app.use(express.static(distDir));
 app.get('*', (_req, res) => res.sendFile(path.join(distDir, 'index.html')));
-app.listen(port, '127.0.0.1', () => {
-  console.log(`TuxAssist API em http://127.0.0.1:${port} (raiz de arquivos: ${root})`);
+
+async function carregarWorkspaceSalvo(): Promise<void> {
+  if (process.env.CHAT_ROOT?.trim()) return;
+  try {
+    const saved = JSON.parse(await fs.readFile(workspaceConfigFile, 'utf8')) as { workspace?: unknown };
+    if (typeof saved.workspace !== 'string') return;
+    const workspace = await fs.realpath(saved.workspace);
+    const stat = await fs.stat(workspace);
+    if (stat.isDirectory()) root = workspace;
+  } catch {
+    // First run or stale saved path: keep CHAT_ROOT/current working directory.
+  }
+}
+
+void carregarWorkspaceSalvo().finally(() => {
+  app.listen(port, '127.0.0.1', () => {
+    console.log(`TuxAssist API em http://127.0.0.1:${port} (raiz de arquivos: ${root})`);
+  });
 });

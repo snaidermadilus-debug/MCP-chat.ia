@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+__pycache__/
+*.pyc
+
+tuxassist_web_config.json
+tuxassist_config.json
+tuxassist_chaves.enc
