@@ -5,6 +5,7 @@ import socket
 import re
 import threading
 import shlex
+from redacao import redigir_conteudo
 
 _WORKSPACE_LOCK = threading.RLock()
 _WORKSPACE = os.path.realpath(os.getcwd())
@@ -43,20 +44,6 @@ def _arquivo_com_credenciais(caminho: str) -> bool:
         return True
     return os.path.splitext(nome)[1] in {".enc", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"} or bool(re.fullmatch(r"id_(?:rsa|dsa|ecdsa|ed25519)", nome))
 
-
-def redigir_conteudo(texto: str) -> str:
-    texto = re.sub(
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-        "[CHAVE PRIVADA REDIGIDA]", texto,
-    )
-    texto = re.sub(
-        r"\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b",
-        "[SEGREDO REDIGIDO]", texto,
-    )
-    return re.sub(
-        r"(?im)((?:[\"']?)[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization)[\w.-]*[\"']?\s*[:=]\s*)[\"']?[^,\r\n}]*",
-        r"\1[SEGREDO REDIGIDO]", texto,
-    )
 
 mcp = MCPServer("TuxServer")
 
@@ -185,8 +172,8 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
         return f"Erro inesperado ao ler a pasta '{pasta}': {e}"
 
 @mcp.tool()
-def ler_arquivo(arquivo: str) -> str:
-    """Lê e retorna o conteúdo de um arquivo de texto no Termux com validações de existência e limite de tamanho."""
+def ler_arquivo(arquivo: str, linha_inicio: int = 1, limite_linhas: int = 200) -> str:
+    """Lê arquivo texto (inclusive sem extensão), com redação de valores secretos e paginação por linhas."""
     try:
         cwd = _obter_pasta_trabalho()
         caminho_abs = _caminho_na_pasta_de_trabalho(arquivo, cwd)
@@ -211,17 +198,45 @@ def ler_arquivo(arquivo: str) -> str:
         if not os.access(caminho_abs, os.R_OK):
             return f"Erro de Permissão: Sem permissão de leitura no arquivo '{caminho_abs}'."
 
-        tamanho = os.path.getsize(caminho_abs)
-        if tamanho > 500 * 1024:
-            return (
-                f"Erro: O arquivo '{arquivo}' é muito grande ({tamanho / 1024:.1f} KB). "
-                "Para evitar estourar o limite de tokens da IA, o limite de leitura é 500 KB."
-            )
+        try:
+            linha_inicio = int(linha_inicio)
+            limite_linhas = max(1, min(int(limite_linhas), 300))
+        except (TypeError, ValueError):
+            return "Erro: linha_inicio e limite_linhas precisam ser números inteiros."
+        if linha_inicio < 1:
+            return "Erro: linha_inicio deve ser maior ou igual a 1."
 
-        with open(caminho_abs, 'r', encoding='utf-8', errors='replace') as f:
-            conteudo = f.read()
+        with open(caminho_abs, "rb") as arquivo_binario:
+            if b"\0" in arquivo_binario.read(8192):
+                return "O arquivo parece binário e não foi enviado para análise como texto."
 
-        return redigir_conteudo(conteudo) if conteudo else "(Arquivo existente, porém está vazio - 0 bytes)"
+        linhas = []
+        tem_mais = False
+        with open(caminho_abs, "r", encoding="utf-8", errors="replace") as f:
+            for numero, linha in enumerate(f, start=1):
+                if numero < linha_inicio:
+                    continue
+                if len(linhas) >= limite_linhas:
+                    tem_mais = True
+                    break
+                conteudo_linha = linha.rstrip("\r\n")
+                if len(conteudo_linha) > 16000:
+                    conteudo_linha = conteudo_linha[:16000] + " [linha longa truncada; trecho restante não foi incluído]"
+                linhas.append(f"{numero:>6}: {conteudo_linha}")
+
+        if not linhas:
+            return f"O arquivo existe, mas não há conteúdo a partir da linha {linha_inicio}."
+        linha_fim = linha_inicio + len(linhas) - 1
+        estado_pagina = (
+            f"há mais conteúdo; solicite linha_inicio={linha_fim + 1} para continuar"
+            if tem_mais else "fim do arquivo"
+        )
+        aviso = (
+            "[LEITURA SEGURA: valores de credenciais foram ocultados intencionalmente; "
+            "a estrutura e o restante do código foram preservados. Não solicite os valores secretos.]\n"
+        )
+        conteudo = redigir_conteudo("\n".join(linhas))
+        return f"{aviso}Arquivo: {arquivo} · linhas {linha_inicio}–{linha_fim} · {estado_pagina}\n{conteudo}"
 
     except PermissionError as erro:
         return f"Erro de Permissão ao ler o arquivo '{arquivo}': {erro}"

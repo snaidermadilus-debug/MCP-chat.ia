@@ -59,6 +59,8 @@ Ao iniciar, escolha o provedor no menu 1 (Gemini), 2 (Groq) ou 3 (Codex). Gemini
 
 O terminal aceita `cd pasta` e pedidos como “entre na pasta Nmap.ip”; o diretório é aplicado ao cliente e ao servidor MCP. `ls`, leitura de arquivos e comandos seguintes usam esse mesmo diretório. A navegação não apaga a conversa. A memória operacional entre sessões fica em `tuxassist_context.json` (ignorado pelo Git): guarda diretório/projeto, último arquivo aberto, tarefa recente e operações, sem transcrição, conteúdo de arquivos ou chaves. `/clear` limpa a conversa ativa, preservando o diretório de trabalho e o estado persistente da tarefa.
 
+A ferramenta `ler_arquivo` aceita arquivos de texto com ou sem extensão. Valores sensíveis são ocultados mantendo aspas, atribuição e código ao redor; `[SEGREDO REDIGIDO]` informa ao modelo que aquele valor foi removido intencionalmente e que deve analisar o restante sem pedir nem adivinhar o segredo. A leitura é paginada por linhas (`linha_inicio` e `limite_linhas`, padrão 200 e máximo 300), informa a faixa recebida e como pedir a próxima página. Arquivos binários são identificados e não enviados como texto.
+
 O servidor MCP oferece listagem, leitura, busca, execução Bash e comando remoto opcional para ESP32. Este repositório não registra ferramenta nem integração YouTube; nenhuma chamada ou resultado de YouTube é simulado.
 
 O acesso opcional ao ESP32 usa `TUXASSIST_ESP32_HOST` e `TUXASSIST_ESP32_PORT` (padrão `2222`), definidos no ambiente antes de iniciar `python chat.py`.

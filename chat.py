@@ -13,6 +13,7 @@ import urllib.request
 import urllib.error
 import unicodedata
 import contexto as contexto_modulo
+import redacao as redacao_modulo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cofre  # cofre criptografado das chaves de API (cofre.py)
@@ -199,12 +200,6 @@ _PADROES_CHAVE = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
     r"mfa\.[\w-]{80,}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,})"
 )
-_PADROES_CHAVE_PRIVADA = re.compile(
-    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-)
-_PADROES_CREDENCIAL = re.compile(
-    r"(?im)(\b[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key)[\w.-]*[\"']?\s*[:=]\s*)[\"']?.*$"
-)
 
 
 def registrar_segredo(valor):
@@ -216,9 +211,7 @@ def redigir(texto):
     texto = str(texto)
     for s in sorted(_SEGREDOS, key=len, reverse=True):
         texto = texto.replace(s, "[REDACTED]")
-    texto = _PADROES_CHAVE_PRIVADA.sub("[CHAVE PRIVADA REDIGIDA]", texto)
-    texto = _PADROES_CREDENCIAL.sub(r"\1[SEGREDO REDIGIDO]", texto)
-    return _PADROES_CHAVE.sub("[SEGREDO REDIGIDO]", texto)
+    return redacao_modulo.redigir_conteudo(texto)
 
 
 def contem_chave(texto):
@@ -1086,6 +1079,9 @@ INSTRUCOES = (
     "   d) Somente após verificar os dados reais dos arquivos apresente seu diagnóstico.\n"
     "3. DIAGNÓSTICO E AUTO-CORREÇÃO DE ERROS DE FERRAMENTA: Se uma ferramenta retornar erro (ex: 'caminho não existe'), "
     "   analise a causa real (caminho relativo vs absoluto), tente localizar com 'procurar_arquivos' e auto-corrija a operação.\n"
+    "3a. ARQUIVOS COM SEGREDOS: O marcador [SEGREDO REDIGIDO] indica que somente o valor sensível foi ocultado intencionalmente. "
+    "A estrutura e o restante do código foram preservados; analise sintaxe, lógica, imports e configuração normalmente. "
+    "Nunca peça que o usuário revele o valor nem invente o conteúdo oculto. Se o marcador aparecer na resposta, examine o restante recebido.\n"
     "4. EXECUÇÃO DIRETA: Para rodar comandos, compilar ou testar, NUNCA diga para o usuário digitar. USE 'executar_comando' diretamente.\n"
     "5. NAVEGAÇÃO DE PASTAS: Quando o usuário pedir apenas para entrar, mudar ou acessar uma pasta, "
     "não liste arquivos, não execute Bash/Git e não faça análise. A troca de diretório é a ação completa; "

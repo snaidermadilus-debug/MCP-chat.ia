@@ -3,6 +3,8 @@ import express, { type Request, type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,7 +25,7 @@ function redactSecrets(text: string): string {
   return text
     .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, '[CHAVE PRIVADA REDIGIDA]')
     .replace(/\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g, '[SEGREDO REDIGIDO]')
-    .replace(/((?:["']?)[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization)[\w.-]*["']?\s*[:=]\s*)["']?[^,\r\n}]*/gim, '$1[SEGREDO REDIGIDO]')
+    .replace(/((?:["']?)(?:[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization|database[_-]?url|connection[_-]?string|dsn)|[\w.-]+[_\-.](?:token|secret|senha|cookie|bearer)|token|secret|senha|cookie|bearer)["']?\s*[:=]\s*)(["'])(?:\\.|(?!(?:\2))[\s\S])*?\2/gim, (_match, prefix: string, quote: string) => `${prefix}${quote}[SEGREDO REDIGIDO]${quote}`)
     .replace(/(authorization\s*:\s*bearer\s+)[^\s,]+/gim, '$1[SEGREDO REDIGIDO]');
 }
 
@@ -64,7 +66,7 @@ app.use(express.json({ limit: '256kb' }));
 
 const declarations: FunctionDeclaration[] = [
   { name: 'listar_arquivos', description: 'Lista arquivos e pastas dentro da raiz permitida.', parameters: { type: Type.OBJECT, properties: { pasta: { type: Type.STRING, description: 'Caminho relativo à raiz permitida.' } } } },
-  { name: 'ler_arquivo', description: 'Lê um arquivo de texto de até 500 KB dentro da raiz permitida.', parameters: { type: Type.OBJECT, properties: { arquivo: { type: Type.STRING, description: 'Caminho relativo à raiz permitida.' } }, required: ['arquivo'] } },
+  { name: 'ler_arquivo', description: 'Lê arquivos de texto, inclusive sem extensão, com segredos redigidos e paginação por linhas.', parameters: { type: Type.OBJECT, properties: { arquivo: { type: Type.STRING, description: 'Caminho relativo à raiz permitida.' }, linha_inicio: { type: Type.NUMBER, description: 'Primeira linha da página (padrão 1).' }, limite_linhas: { type: Type.NUMBER, description: 'Linhas por página, máximo 300 (padrão 200).' } }, required: ['arquivo'] } },
   { name: 'procurar_arquivos', description: 'Busca nomes de arquivos e pastas dentro da raiz permitida.', parameters: { type: Type.OBJECT, properties: { nome_ou_padrao: { type: Type.STRING }, pasta: { type: Type.STRING } }, required: ['nome_ou_padrao'] } },
 ];
 
@@ -147,8 +149,31 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
       if (isSensitiveFile(file)) return 'Leitura bloqueada: o caminho parece conter credenciais ou material privado.';
       const stat = await fs.stat(file);
       if (!stat.isFile()) return 'O caminho informado não é um arquivo.';
-      if (stat.size > 500 * 1024) return 'Arquivo maior que o limite de leitura de 500 KB.';
-      return redactSecrets((await fs.readFile(file, 'utf8')) || '(arquivo vazio)');
+      const linhaInicio = Math.max(1, Math.floor(Number(args.linha_inicio) || 1));
+      const limiteLinhas = Math.max(1, Math.min(300, Math.floor(Number(args.limite_linhas) || 200)));
+      const amostra = await fs.open(file, 'r');
+      try {
+        const buffer = Buffer.alloc(8192);
+        const { bytesRead } = await amostra.read(buffer, 0, buffer.length, 0);
+        if (buffer.subarray(0, bytesRead).includes(0)) return 'O arquivo parece binário e não foi enviado para análise como texto.';
+      } finally {
+        await amostra.close();
+      }
+      const linhas: string[] = [];
+      let temMais = false;
+      let numero = 0;
+      const leitor = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+      for await (const linha of leitor) {
+        numero += 1;
+        if (numero < linhaInicio) continue;
+        if (linhas.length >= limiteLinhas) { temMais = true; leitor.close(); break; }
+        const segura = linha.length > 16000 ? `${linha.slice(0, 16000)} [linha longa truncada]` : linha;
+        linhas.push(`${String(numero).padStart(6)}: ${segura}`);
+      }
+      if (!linhas.length) return `O arquivo existe, mas não há conteúdo a partir da linha ${linhaInicio}.`;
+      const linhaFim = linhaInicio + linhas.length - 1;
+      const pagina = temMais ? `há mais conteúdo; próxima página começa na linha ${linhaFim + 1}` : 'fim do arquivo';
+      return `[LEITURA SEGURA: valores de credenciais foram ocultados intencionalmente; estrutura e restante do código foram preservados. Não solicite valores secretos.]\nArquivo: ${getString(args, 'arquivo')} · linhas ${linhaInicio}–${linhaFim} · ${pagina}\n${redactSecrets(linhas.join('\n'))}`;
     }
 
     if (name === 'listar_arquivos') {
@@ -301,7 +326,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         model,
         contents,
         config: {
-          systemInstruction: 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo.',
+          systemInstruction: 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo. [SEGREDO REDIGIDO] significa que somente o valor confidencial foi ocultado intencionalmente: analise o código restante, não invente o valor e nunca peça ao usuário que o revele. Quando uma leitura indicar que há mais conteúdo, solicite a próxima página usando linha_inicio.',
           tools: [{ functionDeclarations: declarations }],
           maxOutputTokens: effort === 'high' ? 8192 : effort === 'medium' ? 4096 : 2048,
           thinkingConfig: { thinkingLevel },

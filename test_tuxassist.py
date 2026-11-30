@@ -16,6 +16,7 @@ import chat
 import chatgpt_auth
 import codex_engine
 import contexto
+import redacao
 
 def testar_mcp_ferramentas():
     print("🧪 Testando Ferramentas MCP (servidor_mcp.py)...")
@@ -90,6 +91,52 @@ def testar_mcp_ferramentas():
     res_cmd = servidor_mcp.executar_comando("echo 'TuxAssist'")
     assert "TuxAssist" in res_cmd, f"Falha executar_comando: {res_cmd}"
     print("  ✔ Teste 12 (Execução de ferramenta MCP bash): PASSOU")
+
+
+def testar_redacao_de_valores_e_leitura_paginada():
+    print("🧪 Testando redação estrutural e leitura paginada...")
+    with tempfile.TemporaryDirectory() as pasta:
+        cwd_original = servidor_mcp._obter_pasta_trabalho()
+        servidor_mcp.definir_diretorio(pasta)
+        arquivo_sem_extensao = os.path.join(pasta, "chave_salva")
+        with open(arquivo_sem_extensao, "w", encoding="utf-8") as f:
+            f.write(
+                'api_key = "FAKE_API_SECRET_123"; marcador = "codigo_preservado"\n'
+                'database_url = "postgres://fake_user:FAKE_DB_PASSWORD@localhost/demo"\n'
+                'token_count = 2\n'
+                'def carregar():\n'
+                '    return os.getenv("APP_API_KEY")\n'
+                'if True print("erro_sintaxe_preservado")\n'
+                'resultado = variavel_nao_definida\n'
+            )
+        resultado = servidor_mcp.ler_arquivo("chave_salva")
+        assert "linhas 1–7" in resultado and "[LEITURA SEGURA:" in resultado
+        assert "[SEGREDO REDIGIDO]" in resultado
+        assert "FAKE_API_SECRET_123" not in resultado and "FAKE_DB_PASSWORD" not in resultado
+        for estrutura in ("marcador =", "codigo_preservado", "token_count = 2", "def carregar():", "os.getenv(\"APP_API_KEY\")", "erro_sintaxe_preservado", "variavel_nao_definida"):
+            assert estrutura in resultado, f"Estrutura analisável removida: {estrutura}\n{resultado}"
+        enviado_ao_cliente = chat.redigir(resultado)
+        assert "marcador =" in enviado_ao_cliente and "def carregar():" in enviado_ao_cliente
+        assert "FAKE_API_SECRET_123" not in enviado_ao_cliente
+        assert "[SEGREDO REDIGIDO] indica" in chat.INSTRUCOES
+
+        # Arquivos maiores que o limite antigo agora podem ser lidos em páginas.
+        arquivo_grande = os.path.join(pasta, "fonte_sem_extensao")
+        with open(arquivo_grande, "w", encoding="utf-8") as f:
+            for numero in range(1, 3001):
+                f.write(f"linha_{numero} " + "x" * 190 + "\n")
+        assert os.path.getsize(arquivo_grande) > 500 * 1024
+        pagina1 = servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=1, limite_linhas=2)
+        assert "linhas 1–2" in pagina1 and "linha_1" in pagina1 and "linha_2" in pagina1
+        assert "há mais conteúdo" in pagina1 and "\n     3: linha_3" not in pagina1
+        pagina2 = servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=3, limite_linhas=2)
+        assert "linhas 3–4" in pagina2 and "linha_3" in pagina2 and "linha_4" in pagina2
+        pagina_final = servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=2999, limite_linhas=2)
+        assert "linhas 2999–3000" in pagina_final and "fim do arquivo" in pagina_final
+        assert "a partir da linha 3001" in servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=3001)
+        servidor_mcp.definir_diretorio(cwd_original)
+    print("  ✔ Valores secretos ocultos sem perder estrutura, incluindo arquivo sem extensão: PASSOU")
+    print("  ✔ Leitura de arquivo >500 KB paginada com linhas e indicação de continuação: PASSOU")
 
 
 def testar_diretorio_de_trabalho():
@@ -593,6 +640,7 @@ if __name__ == "__main__":
     print(" RUNNING TUXASSIST V2.8.0 SUITE DE TESTES ")
     print("==========================================")
     testar_mcp_ferramentas()
+    testar_redacao_de_valores_e_leitura_paginada()
     testar_diretorio_de_trabalho()
     testar_tamanhos_e_mensagens()
     testar_comandos_ls_diretos()
