@@ -36,7 +36,9 @@ const port = Number(process.env.PORT || 3001);
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(currentDir, 'dist');
 const workspaceConfigFile = path.join(currentDir, 'tuxassist_web_config.json');
-let root = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
+// SESSION_HOME: the directory where TuxAssist was initially started
+const sessionHome = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
+let root = sessionHome;
 const maxMessageLength = 12_000;
 const conversations = new Map<string, { contents: Content[]; updatedAt: number; model: string }>();
 const availableModels = [
@@ -75,6 +77,7 @@ function getString(args: ToolArgs, key: string, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
 
+// Enhanced navigation intent detection
 function isSimpleListRequest(message: string): boolean {
   const normalized = message.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase().trim();
   return /^(?:(?:por favor|pode|poderia)\s+)?(?:(?:faz|faca|fazer|roda|rode|executa|execute|lista|liste|listar|mostra|mostre)\s+)?(?:o\s+)?(?:comando\s+)?ls(?:\s+(?:pra mim|para mim|par mim|aqui|nessa pasta|nesta pasta|na pasta atual))?[.!?]*$/.test(normalized);

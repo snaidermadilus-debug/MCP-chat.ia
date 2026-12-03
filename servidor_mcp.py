@@ -8,26 +8,123 @@ import shlex
 from redacao import redigir_conteudo
 
 _WORKSPACE_LOCK = threading.RLock()
-_WORKSPACE = os.path.realpath(os.getcwd())
+
+
+def _detectar_raiz_projeto(cwd: str) -> str:
+    """Procura marcadores próximos; não sobe indefinidamente até uma home abrangente."""
+    atual = os.path.realpath(cwd)
+    inicio = atual
+    home = os.path.realpath(os.path.expanduser("~"))
+    marcadores = (".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "setup.py", "requirements.txt", "pom.xml")
+    for _ in range(3):
+        if (atual != home or inicio == home) and any(os.path.exists(os.path.join(atual, marcador)) for marcador in marcadores):
+            return atual
+        pai = os.path.dirname(atual)
+        if pai == atual:
+            break
+        atual = pai
+    return os.path.realpath(cwd)
+
+
+_CWD = os.path.realpath(os.environ.get("TUXASSIST_CWD") or os.getcwd())
+CWD = _CWD
+_SESSION_HOME_CONFIGURADO = "TUXASSIST_SESSION_HOME" in os.environ
+SESSION_HOME = os.path.realpath(os.path.expanduser(
+    os.environ.get("TUXASSIST_SESSION_HOME") or _CWD
+))
+TERMUX_HOME = os.path.realpath(
+    os.environ.get("TUXASSIST_TERMUX_HOME") or os.environ.get("HOME") or os.path.expanduser("~")
+)
+PROJECT_ROOT = os.path.realpath(os.path.expanduser(
+    os.environ.get("TUXASSIST_PROJECT_ROOT") or _detectar_raiz_projeto(_CWD)
+))
+if PROJECT_ROOT == TERMUX_HOME:
+    PROJECT_ROOT = os.path.realpath(os.path.dirname(__file__))
+_roots_env = os.environ.get("TUXASSIST_ALLOWED_ROOTS", "")
+_raizes_padrao = [PROJECT_ROOT, _CWD]
+_raizes_navegacao = {TERMUX_HOME}
+if _SESSION_HOME_CONFIGURADO:
+    _raizes_navegacao.add(SESSION_HOME)
+_raizes_padrao = [r for r in _raizes_padrao if r not in _raizes_navegacao]
+ALLOWED_ROOTS = list(dict.fromkeys(
+    _raizes_padrao + [
+        os.path.realpath(os.path.expanduser(p)) for p in _roots_env.split(os.pathsep)
+        if p and os.path.isdir(os.path.expanduser(p))
+        and os.path.realpath(os.path.expanduser(p)) != TERMUX_HOME
+    ]
+))
+READ_ONLY_ROOTS = []
+_WORKSPACE = _CWD
 
 
 def _obter_pasta_trabalho() -> str:
     with _WORKSPACE_LOCK:
-        return _WORKSPACE
+        return CWD
 
 
 def _caminho_na_pasta_de_trabalho(caminho: str, raiz=None) -> str:
-    """Resolve um caminho e impede que ferramentas de leitura escapem do CWD."""
-    raiz = os.path.realpath(raiz or _obter_pasta_trabalho())
+    """Resolve relativo ao CWD e permite o destino só se pertencer a ALLOWED_ROOTS."""
+    base = os.path.realpath(raiz or _obter_pasta_trabalho())
     expandido = os.path.expanduser(caminho)
-    alvo = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(raiz, expandido))
-    try:
-        dentro = os.path.commonpath((raiz, alvo)) == raiz
-    except ValueError:
-        dentro = False
-    if not dentro:
-        raise PermissionError("O caminho está fora da pasta de trabalho selecionada.")
+    alvo = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(base, expandido))
+    if not any(_esta_dentro(alvo, autorizado) for autorizado in ALLOWED_ROOTS):
+        raise PermissionError("O caminho não está dentro de nenhuma raiz autorizada (ALLOWED_ROOTS).")
     return alvo
+
+
+def _esta_dentro(caminho: str, raiz: str) -> bool:
+    try:
+        return os.path.commonpath((os.path.realpath(raiz), os.path.realpath(caminho))) == os.path.realpath(raiz)
+    except ValueError:
+        return False
+
+
+def _eh_destino_navegacao(caminho: str) -> bool:
+    """Permite navegação sob TERMUX_HOME e o retorno exato a SESSION_HOME, sem autorizar arquivos."""
+    destino = os.path.realpath(os.path.expanduser(str(caminho)))
+    return destino == SESSION_HOME or _esta_dentro(destino, TERMUX_HOME)
+
+
+def _expandir_home_terminal(caminho: str) -> str:
+    valor = str(caminho or "").strip()
+    if valor in ("", "$HOME", "${HOME}", "~"):
+        return TERMUX_HOME
+    if valor.startswith("$HOME/"):
+        return os.path.join(TERMUX_HOME, valor[len("$HOME/"):])
+    if valor.startswith("${HOME}/"):
+        return os.path.join(TERMUX_HOME, valor[len("${HOME}/"):])
+    if valor.startswith("~/"):
+        return os.path.join(TERMUX_HOME, valor[2:])
+    return os.path.expanduser(valor)
+
+
+def configurar_espaco(cwd: str, project_root: str, allowed_roots=None, session_home=None, termux_home=None):
+    """Configura o estado de diretórios (também usado nos testes)."""
+    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS, SESSION_HOME, TERMUX_HOME
+    session_home_explicito = session_home is not None
+    cwd = os.path.realpath(os.path.expanduser(cwd))
+    project_root = os.path.realpath(os.path.expanduser(project_root))
+    session_home = os.path.realpath(os.path.expanduser(session_home or cwd))
+    termux_home = os.path.realpath(os.path.expanduser(termux_home or TERMUX_HOME))
+    if not all(os.path.isdir(p) for p in (cwd, project_root, session_home, termux_home)):
+        raise ValueError("CWD, PROJECT_ROOT, SESSION_HOME e TERMUX_HOME precisam ser diretórios existentes.")
+    # Quando SESSION_HOME foi explicitado, não promova essa pasta a raiz de arquivos.
+    raizes = [r for r in (project_root, cwd) if r != termux_home]
+    if session_home_explicito:
+        raizes = [r for r in raizes if r != session_home]
+    raizes.extend(
+        os.path.realpath(os.path.expanduser(r)) for r in (allowed_roots or [])
+        if os.path.isdir(os.path.expanduser(r))
+        and os.path.realpath(os.path.expanduser(r)) != termux_home
+    )
+    with _WORKSPACE_LOCK:
+        _WORKSPACE = cwd
+        CWD = cwd
+        PROJECT_ROOT = project_root
+        SESSION_HOME = session_home
+        TERMUX_HOME = termux_home
+        ALLOWED_ROOTS = list(dict.fromkeys(raizes))
+        READ_ONLY_ROOTS = []
 
 
 def _arquivo_com_credenciais(caminho: str) -> bool:
@@ -48,19 +145,41 @@ def _arquivo_com_credenciais(caminho: str) -> bool:
 mcp = MCPServer("TuxServer")
 
 @mcp.tool()
-def definir_diretorio(pasta: str) -> str:
-    """Define a pasta de trabalho para ferramentas relativas e comandos deste servidor MCP."""
+def definir_diretorio(pasta: str, adicionar_raiz: bool = False, definir_projeto: bool = False,
+                      somente_leitura: bool = False) -> str:
+    """Define CWD; adicionar_raiz só é usado após seleção explícita do usuário no cliente."""
+    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS
     try:
-        expandido = os.path.expanduser(pasta)
-        caminho = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(_obter_pasta_trabalho(), expandido))
+        cwd = _obter_pasta_trabalho()
+        expandido = _expandir_home_terminal(pasta)
+        caminho = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(cwd, expandido))
         if not os.path.isdir(caminho):
-            return f"Erro: '{caminho}' não existe ou não é uma pasta."
+            return (f"Erro: '{pasta}' não existe ou não é uma pasta. CWD atual: '{cwd}'. "
+                    f"Caminho resolvido: '{caminho}'. Caminhos relativos são resolvidos a partir do CWD atual.")
         if not os.access(caminho, os.R_OK | os.X_OK):
             return f"Erro: sem permissão para acessar '{caminho}'."
-        global _WORKSPACE
+        if adicionar_raiz and caminho == TERMUX_HOME:
+            return "Erro: TERMUX_HOME é permitido somente para navegação; não pode ser adicionado a ALLOWED_ROOTS."
+        if somente_leitura and not adicionar_raiz:
+            return "Erro: autorização somente leitura exige adicionar_raiz=True."
+        dentro_raiz_autorizada = any(_esta_dentro(caminho, raiz) for raiz in ALLOWED_ROOTS)
+        destino_navegacao = _eh_destino_navegacao(caminho)
+        if not adicionar_raiz and not dentro_raiz_autorizada and not destino_navegacao:
+            return f"Erro: pasta fora das raízes autorizadas: '{caminho}'."
         with _WORKSPACE_LOCK:
             _WORKSPACE = caminho
-        return f"Pasta de trabalho MCP alterada para: {caminho}"
+            CWD = caminho
+            if adicionar_raiz:
+                ALLOWED_ROOTS.append(caminho)
+                ALLOWED_ROOTS[:] = list(dict.fromkeys(ALLOWED_ROOTS))
+                if somente_leitura:
+                    READ_ONLY_ROOTS.append(caminho)
+                    READ_ONLY_ROOTS[:] = list(dict.fromkeys(READ_ONLY_ROOTS))
+            if definir_projeto:
+                PROJECT_ROOT = caminho
+                if caminho not in ALLOWED_ROOTS:
+                    ALLOWED_ROOTS.append(caminho)
+        return f"CWD: {caminho}\nSESSION_HOME: {SESSION_HOME}\nPROJECT_ROOT: {PROJECT_ROOT}\nALLOWED_ROOTS: {', '.join(ALLOWED_ROOTS)}"
     except Exception as erro:
         return f"Erro ao definir pasta de trabalho: {erro}"
 
@@ -70,7 +189,12 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
     """Lista todos os arquivos e subpastas de um diretório com verificação rigorosa de existência, permissões e tipo de caminho."""
     try:
         cwd = _obter_pasta_trabalho()
-        caminho_abs = _caminho_na_pasta_de_trabalho(pasta, cwd)
+        expandido = _expandir_home_terminal(pasta)
+        destino = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(cwd, expandido))
+        listagem_home_navegacao = destino in {SESSION_HOME, TERMUX_HOME} and not any(
+            _esta_dentro(destino, raiz) for raiz in ALLOWED_ROOTS
+        )
+        caminho_abs = destino if listagem_home_navegacao else _caminho_na_pasta_de_trabalho(pasta, cwd)
 
         # 1. Verifica se o caminho realmente existe
         if not os.path.exists(caminho_abs):
@@ -104,6 +228,9 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
             profundidade_maxima = max(1, min(int(profundidade_maxima), 8))
         except (TypeError, ValueError):
             profundidade_maxima = 3
+        if listagem_home_navegacao:
+            # Permite somente nomes de itens imediatos para o comando ls solicitado.
+            profundidade_maxima = 1
 
         # os.walk para varredura recursiva de arquivos e subpastas
         for raiz, diretorios, arquivos in os.walk(caminho_abs):
@@ -161,7 +288,10 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
                 f"Caminho absoluto: '{caminho_abs}'"
             )
 
-        cabecalho = f"Conteúdo de '{pasta}' (CWD: {cwd} | Absoluto: {caminho_abs}):\n"
+        cabecalho = (
+            f"Conteúdo de '{pasta}' (CWD: {cwd} | PROJECT_ROOT: {PROJECT_ROOT} | "
+            f"Raiz autorizada correspondente: {next((r for r in ALLOWED_ROOTS if _esta_dentro(caminho_abs, r)), 'home de navegação (listagem imediata)' if listagem_home_navegacao else '(nenhuma)')} | Absoluto: {caminho_abs}):\n"
+        )
         aviso = f"\n... listagem limitada aos primeiros {limite_itens} itens.\n" if truncado else "\n"
         resumo = f"\nResumo: {contagem_arqs} arquivo(s), {contagem_dirs} subpasta(s)"
         return cabecalho + "\n".join(resultado) + aviso + resumo
@@ -292,7 +422,10 @@ def procurar_arquivos(nome_ou_padrao: str, pasta: str = ".") -> str:
         if not encontrados:
             return f"Nenhum arquivo ou pasta correspondente a '{nome_ou_padrao}' foi encontrado em '{pasta}'."
 
-        return f"Resultados para '{nome_ou_padrao}' em '{pasta}' (CWD: {cwd}):\n" + "\n".join(sorted(encontrados))
+        return (
+            f"Resultados para '{nome_ou_padrao}' em '{pasta}' (CWD: {cwd} | PROJECT_ROOT: {PROJECT_ROOT}):\n"
+            + "\n".join(sorted(encontrados))
+        )
     except Exception as e:
         return f"Erro ao procurar arquivos: {e}"
 
@@ -305,11 +438,36 @@ def executar_comando(comando: str) -> str:
         except ValueError:
             partes = []
         if partes and partes[0] == "cd" and len(partes) <= 2:
-            destino = partes[1] if len(partes) == 2 else os.path.expanduser("~")
+            destino = _expandir_home_terminal(partes[1] if len(partes) == 2 else "")
             return definir_diretorio(destino)
+        cwd = _obter_pasta_trabalho()
+        cwd_dentro_raiz = any(_esta_dentro(cwd, raiz) for raiz in ALLOWED_ROOTS)
+        cwd_somente_leitura = any(_esta_dentro(cwd, raiz) for raiz in READ_ONLY_ROOTS)
+        if cwd_somente_leitura:
+            if partes == ["pwd"]:
+                return cwd
+            if partes == ["ls"]:
+                try:
+                    return "\n".join(sorted(nome for nome in os.listdir(cwd) if not nome.startswith(".")))
+                except OSError as erro:
+                    return f"Erro ao listar diretório somente leitura: {erro}"
+            if partes and partes[0] == "cd" and len(partes) <= 2:
+                destino = _expandir_home_terminal(partes[1] if len(partes) == 2 else "")
+                return definir_diretorio(destino)
+            return "Erro: Comando bloqueado: esta pasta foi autorizada somente para leitura e análise."
+        if _eh_destino_navegacao(cwd) and not cwd_dentro_raiz:
+            if partes == ["pwd"]:
+                return cwd
+            if partes == ["ls"]:
+                try:
+                    return "\n".join(sorted(nome for nome in os.listdir(cwd) if not nome.startswith(".")))
+                except OSError as erro:
+                    return f"Erro ao listar Home de navegação: {erro}"
+            return ("Erro: Comando bloqueado no Home de navegação: somente pwd, ls simples e cd são permitidos. "
+                    "Volte para um diretório autorizado para ler ou alterar arquivos.")
         resultado = subprocess.run(
             comando, shell=True, capture_output=True, text=True, timeout=25,
-            cwd=_obter_pasta_trabalho(),
+            cwd=cwd,
         )
         saida = (resultado.stdout or "") + (resultado.stderr or "")
         ret_code = resultado.returncode

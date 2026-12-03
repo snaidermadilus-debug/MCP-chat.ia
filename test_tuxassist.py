@@ -7,6 +7,7 @@ import json
 import io
 import time
 import shlex
+import re
 from unittest.mock import patch
 
 # Importa módulos a testar
@@ -17,6 +18,8 @@ import chatgpt_auth
 import codex_engine
 import contexto
 import redacao
+import diagnostico_visual
+from rich.console import Console
 
 def testar_mcp_ferramentas():
     print("🧪 Testando Ferramentas MCP (servidor_mcp.py)...")
@@ -31,12 +34,12 @@ def testar_mcp_ferramentas():
         cwd_original = os.getcwd()
         try:
             os.chdir(temp_dir)
-            servidor_mcp.definir_diretorio(temp_dir)
+            servidor_mcp.configurar_espaco(temp_dir, temp_dir)
             res_vazia = servidor_mcp.listar_arquivos(".")
             assert "vazia" in res_vazia.lower(), f"Falha pasta vazia: {res_vazia}"
         finally:
             os.chdir(cwd_original)
-            servidor_mcp.definir_diretorio(cwd_original)
+            servidor_mcp.configurar_espaco(cwd_original, cwd_original)
         print("  ✔ Teste 7 (Pasta vazia): PASSOU")
 
     # 3. Testar pasta inexistente
@@ -53,12 +56,12 @@ def testar_mcp_ferramentas():
         cwd_original = os.getcwd()
         try:
             os.chdir(os.path.dirname(temp_path))
-            servidor_mcp.definir_diretorio(os.path.dirname(temp_path))
+            servidor_mcp.configurar_espaco(os.path.dirname(temp_path), os.path.dirname(temp_path))
             res_ler = servidor_mcp.ler_arquivo(os.path.basename(temp_path))
             assert "Conteúdo de teste TuxAssist 2.2" in res_ler, f"Falha ler_arquivo: {res_ler}"
         finally:
             os.chdir(cwd_original)
-            servidor_mcp.definir_diretorio(cwd_original)
+            servidor_mcp.configurar_espaco(cwd_original, cwd_original)
         print("  ✔ Teste 9 (Leitura de arquivo): PASSOU")
 
         # Testar ler arquivo inexistente
@@ -72,7 +75,7 @@ def testar_mcp_ferramentas():
         cwd_original = os.getcwd()
         try:
             os.chdir(pasta)
-            servidor_mcp.definir_diretorio(pasta)
+            servidor_mcp.configurar_espaco(pasta, pasta)
             with open(".env", "w", encoding="utf-8") as arquivo:
                 arquivo.write("GEMINI_API_KEY=not-a-real-key\n")
             with open("publico.py", "w", encoding="utf-8") as arquivo:
@@ -82,7 +85,7 @@ def testar_mcp_ferramentas():
             assert "not-a-real-token" not in redigido and "SEGREDO REDIGIDO" in redigido
         finally:
             os.chdir(cwd_original)
-            servidor_mcp.definir_diretorio(cwd_original)
+            servidor_mcp.configurar_espaco(cwd_original, cwd_original)
     assert "not-a-real-token" not in chat.redigir('{"access_token":"not-a-real-token"}')
     assert "not-a-real-token" not in chat.redigir("ghp_" + "A" * 25)
     print("  ✔ Arquivos privados bloqueados e segredos em conteúdo redigidos: PASSOU")
@@ -97,7 +100,7 @@ def testar_redacao_de_valores_e_leitura_paginada():
     print("🧪 Testando redação estrutural e leitura paginada...")
     with tempfile.TemporaryDirectory() as pasta:
         cwd_original = servidor_mcp._obter_pasta_trabalho()
-        servidor_mcp.definir_diretorio(pasta)
+        servidor_mcp.configurar_espaco(pasta, pasta)
         arquivo_sem_extensao = os.path.join(pasta, "chave_salva")
         with open(arquivo_sem_extensao, "w", encoding="utf-8") as f:
             f.write(
@@ -134,9 +137,101 @@ def testar_redacao_de_valores_e_leitura_paginada():
         pagina_final = servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=2999, limite_linhas=2)
         assert "linhas 2999–3000" in pagina_final and "fim do arquivo" in pagina_final
         assert "a partir da linha 3001" in servidor_mcp.ler_arquivo("fonte_sem_extensao", linha_inicio=3001)
-        servidor_mcp.definir_diretorio(cwd_original)
+        servidor_mcp.configurar_espaco(cwd_original, cwd_original)
     print("  ✔ Valores secretos ocultos sem perder estrutura, incluindo arquivo sem extensão: PASSOU")
     print("  ✔ Leitura de arquivo >500 KB paginada com linhas e indicação de continuação: PASSOU")
+
+
+def testar_diagnostico_visual_terminal():
+    print("🧪 Testando cartões visuais de diagnóstico no terminal...")
+    resposta = """Resumo da análise.
+🔴 ERRO CONFIRMADO — src/app.py:25
+Tipo: Nome indefinido
+Trecho: `return resultado`
+Explicação: A variável não foi inicializada.
+Impacto: A execução pode falhar nesta linha.
+Solução sugerida: Definir a variável antes do uso.
+🟡 PONTO DE ATENÇÃO — src/app.py:38
+Tipo: Tratamento de exceção
+Trecho: `except Exception:`
+Explicação: Pode ocultar erros inesperados.
+Solução sugerida: Capturar exceções específicas.
+🔵 INFORMAÇÃO TÉCNICA — src/app.py
+Tipo: Dependência
+Explicação: O arquivo usa uma biblioteca externa.
+🔹 DEPENDÊNCIA EXTERNA — src/helpers.py
+Explicação: A função referenciada precisa ser conferida no módulo relacionado.
+⚪ INFORMAÇÃO INSUFICIENTE — src/app.py
+Explicação: Não foi possível confirmar o comportamento sem executar os testes.
+🟢 VERIFICADO — src/app.py:42
+Tipo: Teste unitário
+Explicação: O teste informado passou.
+"""
+    itens, restante = diagnostico_visual.extrair_diagnosticos(resposta)
+    assert len(itens) == 6 and "Resumo da análise" in restante
+    assert itens[0].local == "src/app.py:25"
+    assert "return resultado" in itens[0].corpo
+    assert chat.pedido_de_diagnostico_visual("Analise este arquivo de código")
+    assert chat.pedido_de_diagnostico_visual("corrija esse erro no script")
+    assert not chat.pedido_de_diagnostico_visual("Olá, tudo bem?")
+
+    saida = io.StringIO()
+    terminal = Console(file=saida, force_terminal=True, color_system="truecolor", width=100)
+    assert diagnostico_visual.renderizar_resposta(terminal, resposta)
+    rendered = saida.getvalue()
+    for texto in ("ERRO CONFIRMADO", "PONTO DE ATENÇÃO", "INFORMAÇÃO TÉCNICA", "VERIFICADO", "src/app.py", "Linha: 25", "return resultado"):
+        assert texto in rendered
+    assert "\x1b[" in rendered  # Rich emite cor ANSI no terminal.
+    assert not re.search(r"\x1b\[\d+;\d+H", rendered)  # Sem reposicionamento do cursor de entrada.
+    assert "\x1b[?25" not in rendered and "\x1b[H" not in rendered
+    assert not diagnostico_visual.renderizar_resposta(terminal, "Resposta comum sem diagnóstico.")
+    captura_longa = io.StringIO()
+    terminal_estreito = Console(file=captura_longa, force_terminal=True, color_system="standard", width=24)
+    with patch.object(chat, "console", terminal_estreito):
+        chat.mostrar_resultado("x" * 5000 + "\nFIM_DA_SAIDA", max_linhas=None)
+    assert "FIM_DA_SAIDA" in captura_longa.getvalue() and "".join(captura_longa.getvalue().split()).count("x") >= 5000
+    print("  ✔ Erros, avisos, informações, dependências, insuficiência e verificações: PASSOU")
+    print("  ✔ Destaque ANSI com linha/trecho sem sequências de reposicionamento do cursor: PASSOU")
+
+
+def testar_modos_de_saida_e_erros_de_ferramenta():
+    print("🧪 Testando modos normal, diagnóstico e depuração...")
+
+    class SessaoFalsa:
+        def __init__(self, texto, erro=False):
+            self.texto = texto
+            self.erro = erro
+
+        async def call_tool(self, _nome, arguments=None):
+            from types import SimpleNamespace
+            return SimpleNamespace(content=[SimpleNamespace(text=self.texto)], isError=self.erro)
+
+    async def executar(modo, texto, erro=False, mostrar_saida=False):
+        sessao = chat.Sessao()
+        sessao.permissao = "total"
+        sessao.modo_saida = modo
+        with chat.console.capture() as captura:
+            resposta = await chat.executar_ferramenta(
+                SessaoFalsa(texto, erro), "ler_arquivo" if "comando" not in texto else "executar_comando",
+                {"arquivo": "alvo.py"} if "comando" not in texto else {"comando": texto},
+                sessao, mostrar_saida=mostrar_saida,
+            )
+        return captura.get(), resposta
+
+    resultado_normal, retorno = asyncio.run(executar("normal", "conteúdo interno de leitura"))
+    assert resultado_normal == "" and "conteúdo interno" in retorno
+    resultado_diag, _ = asyncio.run(executar("diagnostico", "detalhe técnico"))
+    assert "Ler" in resultado_diag and "detalhe técnico" in resultado_diag
+    resultado_debug, _ = asyncio.run(executar("depuracao", "resposta completa"))
+    assert "Ler" in resultado_debug and "alvo.py" in resultado_debug and "resposta completa" in resultado_debug
+    erro_resumido, resposta_erro = asyncio.run(executar("normal", "Erro de permissão\ndetalhe técnico completo"))
+    assert "falhou" in erro_resumido and "/ultimo" in erro_resumido
+    assert "detalhe técnico completo" not in erro_resumido and "detalhe técnico completo" in resposta_erro
+    saida_direta, _ = asyncio.run(executar("normal", "a\nb\nc", mostrar_saida=True))
+    assert "a" in saida_direta and "c" in saida_direta
+    assert chat.normalizar_modo_saida("diagnóstico") == "diagnostico"
+    assert chat.normalizar_modo_saida("debug") == "depuracao"
+    print("  ✔ Modo normal silencioso, detalhes sob demanda e erros resumidos com /ultimo: PASSOU")
 
 
 def testar_diretorio_de_trabalho():
@@ -159,13 +254,13 @@ def testar_diretorio_de_trabalho():
     cwd_original = os.getcwd()
     try:
         with tempfile.TemporaryDirectory() as pasta:
-            resposta = servidor_mcp.definir_diretorio(pasta)
+            resposta = servidor_mcp.definir_diretorio(pasta, adicionar_raiz=True, definir_projeto=True)
             assert servidor_mcp._obter_pasta_trabalho() == os.path.realpath(pasta), f"Diretório MCP não foi alterado: {servidor_mcp._obter_pasta_trabalho()}"
             assert os.path.realpath(pasta) in resposta
         print("  ✔ Alteração do diretório MCP: PASSOU")
     finally:
         os.chdir(cwd_original)
-        servidor_mcp.definir_diretorio(cwd_original)
+        servidor_mcp.configurar_espaco(cwd_original, cwd_original)
 
 
 def testar_tamanhos_e_mensagens():
@@ -275,10 +370,196 @@ def testar_intencao_entrar_pasta():
     assert chat.extrair_pedido_navegacao("entra na pasta Nmap.ip.") == "Nmap.ip."
     assert chat.extrair_pedido_navegacao("entrar nessa pasta") == ""
     assert chat.extrair_pedido_navegacao("analise a pasta Nmap.ip") is None
-    assert chat.extrair_cd_direto("cd Nmap.ip") == "Nmap.ip"
-    assert chat.extrair_cd_direto("cd") == os.path.expanduser("~")
+    assert chat.extrair_cd_direto("cd Nmap.ip") == chat.resolver_destino_cd("Nmap.ip")
+    assert chat.extrair_cd_direto("cd") == chat.TERMUX_HOME
+    assert chat.extrair_cd_direto("cd ~") == chat.TERMUX_HOME
+    assert chat.extrair_cd_direto("cd $HOME") == chat.TERMUX_HOME
     assert chat.extrair_cd_direto("cd Nmap.ip && ls") is None
+    assert chat.classificar_intencao_diretorio("sair dessa pasta") == "termux_home"
+    assert chat.classificar_intencao_diretorio("sair dessa pasta.") == "termux_home"
+    assert chat.classificar_intencao_diretorio("sair desta pasta") == "termux_home"
+    assert chat.classificar_intencao_diretorio("sair daqui") == "termux_home"
+    assert chat.classificar_intencao_diretorio("voltar para o home") == "termux_home"
+    assert chat.classificar_intencao_diretorio("voltar pro home") == "termux_home"
+    assert chat.classificar_intencao_diretorio("voltar para o home do Termux") == "termux_home"
+    assert chat.classificar_intencao_diretorio("voltar para o home do terminal") == "termux_home"
+    assert chat.classificar_intencao_diretorio("voltar para o início do terminal") == "termux_home"
+    assert chat.classificar_intencao_diretorio("ir para o home") == "termux_home"
+    assert chat.classificar_intencao_diretorio("vai para o home") == "termux_home"
+    assert chat.classificar_intencao_diretorio("quero sair do projeto") == "termux_home"
+    assert chat.classificar_intencao_diretorio("sair do projeto") == "termux_home"
+    assert chat.classificar_intencao_diretorio("Voltar para a pasta inicial") == "session_home"
+    assert chat.classificar_intencao_diretorio("voltar ao inicio da sessao") == "session_home"
+    assert chat.classificar_intencao_diretorio("voltar para session home") == "session_home"
+    assert chat.classificar_intencao_diretorio("sair dessa pasta") != "session_home"
+    assert chat.classificar_intencao_diretorio("Voltar uma pasta") == "pai"
+    assert chat.classificar_intencao_diretorio("Subir um diretório") == "pai"
+    assert chat.classificar_intencao_diretorio("Ir para a pasta pai") == "pai"
+    assert chat.classificar_intencao_diretorio("Agora sai do TuxAssist") == "encerrar"
+    assert chat.classificar_intencao_diretorio("Sair do TuxAssist") == "encerrar"
+    assert chat.classificar_intencao_diretorio("Fechar o agente") == "encerrar"
     print("  ✔ Pedidos de navegação reconhecidos sem confundir com análise: PASSOU")
+
+
+def testar_navegacao_session_home_e_pwd():
+    print("🧪 Testando TERMUX_HOME, SESSION_HOME e restrição de arquivos...")
+    import tempfile
+
+    cwd_original = os.getcwd()
+    termux_home_original = chat.TERMUX_HOME
+    estado_original = (servidor_mcp.CWD, servidor_mcp.PROJECT_ROOT, list(servidor_mcp.ALLOWED_ROOTS),
+                       servidor_mcp.SESSION_HOME, servidor_mcp.TERMUX_HOME)
+    raizes_chat_originais = list(chat.RAIZES_CAMINHO_AUTORIZADAS)
+    session_home_original = chat.SESSION_HOME_CAMINHO
+    with tempfile.TemporaryDirectory(prefix="tux-navigation-") as temporario:
+        termux_home = os.path.realpath(temporario)
+        session_home = os.path.join(termux_home, "Chat.ia")
+        projeto = os.path.join(termux_home, "Nmap.ip")
+        subpasta = os.path.join(projeto, "setup_ia")
+        pasta_fora = os.path.join(termux_home, "Privado")
+        pasta_chat_nao_autorizada = os.path.join(termux_home, "chat")
+        os.makedirs(session_home)
+        os.makedirs(subpasta)
+        os.makedirs(pasta_fora)
+        os.makedirs(pasta_chat_nao_autorizada)
+        with open(os.path.join(pasta_chat_nao_autorizada, "arquivo.txt"), "w", encoding="utf-8") as f:
+            f.write("conteúdo fora das raízes")
+        with open(os.path.join(termux_home, "home_privado.txt"), "w", encoding="utf-8") as f:
+            f.write("não pode ser lido pela exceção de navegação")
+        try:
+            chat.TERMUX_HOME = termux_home
+            servidor_mcp.configurar_espaco(
+                session_home, projeto, [projeto, session_home],
+                session_home=session_home, termux_home=termux_home,
+            )
+            chat.configurar_raizes_caminho([projeto, session_home])
+            chat.configurar_session_home(session_home)
+            assert servidor_mcp.TERMUX_HOME == termux_home
+            assert servidor_mcp.SESSION_HOME == session_home
+            assert termux_home not in servidor_mcp.ALLOWED_ROOTS
+            assert os.path.realpath(projeto) in servidor_mcp.ALLOWED_ROOTS
+
+            # cd e cd ~ iniciados em Chat.ia resolvem para o Home real do terminal.
+            assert os.path.realpath(servidor_mcp._obter_pasta_trabalho()) == session_home
+            for comando_cd in ("cd", "cd ~"):
+                destino = chat.extrair_cd_direto(comando_cd)
+                assert destino == termux_home
+                assert servidor_mcp.definir_diretorio(destino).startswith("CWD:")
+                assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == termux_home
+                assert servidor_mcp.definir_diretorio(session_home).startswith("CWD:")
+            assert servidor_mcp.executar_comando("cd $HOME").startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == termux_home
+
+            # O retorno por linguagem natural sai do projeto até TERMUX_HOME, não SESSION_HOME.
+            assert servidor_mcp.definir_diretorio(subpasta).startswith("CWD:")
+            assert os.path.realpath(servidor_mcp._obter_pasta_trabalho()) == subpasta
+            intencao = chat.classificar_intencao_diretorio("sair dessa pasta")
+            assert intencao == "termux_home"
+            assert servidor_mcp.definir_diretorio(termux_home).startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == termux_home
+
+            # No Home: somente pwd, ls simples e cd; caminhos de arquivos continuam protegidos.
+            saida_ls = servidor_mcp.executar_comando("ls")
+            assert "Nmap.ip" in saida_ls and "Chat.ia" in saida_ls
+            assert "home_privado.txt" in servidor_mcp.listar_arquivos(".")
+            assert "ALLOWED_ROOTS" in servidor_mcp.ler_arquivo("home_privado.txt")
+            assert "ALLOWED_ROOTS" in servidor_mcp.listar_arquivos("Privado")
+            assert "ALLOWED_ROOTS" in servidor_mcp.procurar_arquivos("home_privado.txt", ".")
+            assert "Comando bloqueado" in servidor_mcp.executar_comando("cat home_privado.txt")
+            assert "Comando bloqueado" in servidor_mcp.executar_comando("touch novo_arquivo.txt")
+            assert "Comando bloqueado" in servidor_mcp.executar_comando("rm home_privado.txt")
+            assert os.path.isfile(os.path.join(termux_home, "home_privado.txt"))
+            assert chat.classificar_comando_shell(f"cd {termux_home}", session_home) == "rotina"
+            assert chat.classificar_comando_shell("cd $HOME", session_home) == "rotina"
+            assert chat.classificar_comando_shell("cd ~", session_home) == "rotina"
+            assert chat.classificar_comando_shell("cat home_privado.txt", termux_home) == "importante"
+
+            # Entrar em uma pasta irmã é permitido sem promovê-la a raiz de arquivos.
+            assert chat.classificar_comando_shell("cd chat", termux_home) == "rotina"
+            assert chat.pedido_de_diagnostico_visual("Analisar o código para mim.")
+            assert chat.pasta_pode_receber_autorizacao_temporaria(pasta_chat_nao_autorizada, [projeto])
+            assert not chat.pasta_pode_receber_autorizacao_temporaria(termux_home, [projeto])
+            assert not chat.pasta_pode_receber_autorizacao_temporaria(session_home, [session_home])
+            assert servidor_mcp.definir_diretorio("chat").startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == pasta_chat_nao_autorizada
+            assert "arquivo.txt" in servidor_mcp.executar_comando("ls")
+            assert "Comando bloqueado" in servidor_mcp.executar_comando("cat arquivo.txt")
+            assert "ALLOWED_ROOTS" in servidor_mcp.ler_arquivo("arquivo.txt")
+            assert "ALLOWED_ROOTS" in servidor_mcp.listar_arquivos(".")
+            assert pasta_chat_nao_autorizada not in servidor_mcp.ALLOWED_ROOTS
+            # Um pedido explícito para analisar a pasta atual concede leitura temporária,
+            # mantendo comandos de escrita/execução bloqueados e sem persistir a raiz.
+            assert servidor_mcp.definir_diretorio(
+                pasta_chat_nao_autorizada, adicionar_raiz=True, somente_leitura=True
+            ).startswith("CWD:")
+            assert "conteúdo fora das raízes" in servidor_mcp.ler_arquivo("arquivo.txt")
+            assert "arquivo.txt" in servidor_mcp.listar_arquivos(".")
+            assert "arquivo.txt" in servidor_mcp.procurar_arquivos("arquivo.txt", ".")
+            assert servidor_mcp.executar_comando("pwd").strip() == pasta_chat_nao_autorizada
+            assert "Comando bloqueado" in servidor_mcp.executar_comando("cat arquivo.txt")
+            assert "somente para leitura" in servidor_mcp.executar_comando("touch outro.txt")
+            assert "somente para leitura" in servidor_mcp.executar_comando("rm arquivo.txt")
+            assert "somente para leitura" in servidor_mcp.executar_comando("python -c 'print(1)'")
+            assert not os.path.exists(os.path.join(pasta_chat_nao_autorizada, "outro.txt"))
+            contexto_temporario = contexto.ContextoTuxAssist(
+                os.path.join(temporario, "contexto-temporario.json"), pasta_chat_nao_autorizada,
+                session_home=session_home,
+            )
+            contexto_temporario.adicionar_raiz_temporaria_leitura(pasta_chat_nao_autorizada)
+            contexto_temporario.registrar_operacao("teste", "Persistir estado sem autorização temporária")
+            assert pasta_chat_nao_autorizada in contexto_temporario.prompt()
+            with open(contexto_temporario.caminho, encoding="utf-8") as arquivo_contexto:
+                estado_salvo = json.load(arquivo_contexto)
+            assert pasta_chat_nao_autorizada not in estado_salvo["raizes_autorizadas"]
+            assert pasta_chat_nao_autorizada in servidor_mcp.READ_ONLY_ROOTS
+            servidor_mcp.configurar_espaco(
+                session_home, projeto, [projeto, session_home],
+                session_home=session_home, termux_home=termux_home,
+            )
+            assert pasta_chat_nao_autorizada not in servidor_mcp.ALLOWED_ROOTS
+            assert servidor_mcp.definir_diretorio("..").startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == termux_home
+
+            # Depois do retorno, cd Chat.ia entra novamente na raiz autorizada.
+            assert servidor_mcp.executar_comando("cd Chat.ia").startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == session_home
+
+            # A intenção de SESSION_HOME permanece separada e usa somente as frases configuradas.
+            assert chat.classificar_intencao_diretorio("voltar ao inicio da sessao") == "session_home"
+            assert servidor_mcp.definir_diretorio(termux_home).startswith("CWD:")
+            assert servidor_mcp.definir_diretorio(session_home).startswith("CWD:")
+            assert os.path.realpath(servidor_mcp.executar_comando("pwd").strip()) == session_home
+
+            # Navegação acima do Home não recebe a exceção; caminhos relativos errados explicam CWD e alvo.
+            acima_home = os.path.dirname(termux_home)
+            assert "fora das raízes autorizadas" in servidor_mcp.definir_diretorio(acima_home)
+            assert os.path.realpath(servidor_mcp._obter_pasta_trabalho()) == session_home
+            servidor_mcp.definir_diretorio(projeto)
+            erro_cd = servidor_mcp.executar_comando("cd Nmap.ip")
+            assert f"CWD atual: '{projeto}'" in erro_cd
+            assert f"Caminho resolvido: '{os.path.join(projeto, 'Nmap.ip')}'" in erro_cd
+
+            ctx = contexto.ContextoTuxAssist(
+                os.path.join(temporario, "context.json"), subpasta, session_home=session_home
+            )
+            assert f"SESSION_HOME: {session_home}" in ctx.prompt()
+            with patch("chat.os.getcwd", return_value=session_home):
+                assert chat.capturar_session_home() == session_home
+            home_nova_sessao = os.path.join(temporario, "home-restart")
+            os.makedirs(home_nova_sessao)
+            with patch("chat.os.getcwd", return_value=home_nova_sessao):
+                assert chat.capturar_session_home() == os.path.realpath(home_nova_sessao)
+                assert chat.capturar_session_home() != session_home
+        finally:
+            servidor_mcp.configurar_espaco(
+                estado_original[0], estado_original[1], allowed_roots=estado_original[2],
+                session_home=estado_original[3], termux_home=estado_original[4],
+            )
+            chat.TERMUX_HOME = termux_home_original
+            chat.configurar_raizes_caminho(raizes_chat_originais)
+            chat.configurar_session_home(session_home_original)
+            os.chdir(cwd_original)
+    print("  ✔ cd, cd ~, cd $HOME, frases, pwd/ls e bloqueios de arquivos: PASSOU")
 
 
 def testar_continuidade_diretorio_memoria_e_recuperacao():
@@ -288,11 +569,15 @@ def testar_continuidade_diretorio_memoria_e_recuperacao():
         projeto = os.path.join(raiz, "Nmap.ip")
         subpasta = os.path.join(projeto, "src")
         os.makedirs(subpasta)
+        arquivo_externo = os.path.join(raiz, "fora.txt")
+        with open(arquivo_externo, "w", encoding="utf-8") as f:
+            f.write("não autorizado")
+        servidor_mcp.configurar_espaco(projeto, projeto)
         with open(os.path.join(subpasta, "main.py"), "w", encoding="utf-8") as f:
             f.write("print('continuidade')\n")
 
         # Testes 1 e 4: cd e ferramentas subsequentes observam o mesmo CWD.
-        assert "alterada para" in servidor_mcp.executar_comando(f"cd {shlex.quote(projeto)}").lower()
+        assert "CWD:" in servidor_mcp.executar_comando(f"cd {shlex.quote(projeto)}")
         assert servidor_mcp._obter_pasta_trabalho() == os.path.realpath(projeto)
         assert "src/" in servidor_mcp.listar_arquivos(".")
         assert os.path.realpath(projeto) in servidor_mcp.executar_comando("pwd")
@@ -319,7 +604,10 @@ def testar_continuidade_diretorio_memoria_e_recuperacao():
 
         async def chamada_mcp_real():
             parametros = chat.StdioServerParameters(
-                command=sys.executable, args=[os.path.join(chat.BASE_DIR, "servidor_mcp.py")]
+                command=sys.executable,
+                args=[os.path.join(chat.BASE_DIR, "servidor_mcp.py")],
+                cwd=projeto,
+                env={**os.environ, "TUXASSIST_CWD": projeto, "TUXASSIST_PROJECT_ROOT": projeto},
             )
             async with chat.stdio_client(parametros) as (leitura_mcp, escrita_mcp):
                 async with chat.ClientSession(leitura_mcp, escrita_mcp) as sessao_mcp:
@@ -329,10 +617,48 @@ def testar_continuidade_diretorio_memoria_e_recuperacao():
                     assert {"definir_diretorio", "listar_arquivos", "ler_arquivo", "executar_comando"} <= nomes
                     await sessao_mcp.call_tool("definir_diretorio", arguments={"pasta": subpasta})
                     retorno = await sessao_mcp.call_tool("ler_arquivo", arguments={"arquivo": "main.py"})
-                    return "".join(item.text for item in retorno.content if item.text)
+                    texto_retorno = "".join(item.text for item in retorno.content if item.text)
+                    pai = await sessao_mcp.call_tool("listar_arquivos", arguments={"pasta": ".."})
+                    texto_pai = "".join(item.text for item in pai.content if item.text)
+                    negado = await sessao_mcp.call_tool("ler_arquivo", arguments={"arquivo": arquivo_externo})
+                    texto_negado = "".join(item.text for item in negado.content if item.text)
+                    return texto_retorno, texto_pai, texto_negado
 
-        resposta_mcp = asyncio.run(chamada_mcp_real())
-        assert "continuidade" in resposta_mcp
+        resposta_mcp, resposta_pai, negado_externo = asyncio.run(chamada_mcp_real())
+        assert "continuidade" in resposta_mcp and "CWD:" in resposta_pai
+        assert "ALLOWED_ROOTS" in negado_externo and "não autorizado" not in negado_externo
+
+        async def retorno_home_mcp_real():
+            parametros = chat.StdioServerParameters(
+                command=sys.executable,
+                args=[os.path.join(chat.BASE_DIR, "servidor_mcp.py")],
+                cwd=subpasta,
+                env={
+                    **os.environ,
+                    "TUXASSIST_CWD": subpasta,
+                    "TUXASSIST_PROJECT_ROOT": projeto,
+                    "TUXASSIST_SESSION_HOME": raiz,
+                    "TUXASSIST_ALLOWED_ROOTS": projeto,
+                },
+            )
+            async with chat.stdio_client(parametros) as (leitura_mcp, escrita_mcp):
+                async with chat.ClientSession(leitura_mcp, escrita_mcp) as sessao_mcp:
+                    await sessao_mcp.initialize()
+                    navegacao = await sessao_mcp.call_tool("definir_diretorio", arguments={"pasta": raiz})
+                    saida_nav = "".join(item.text for item in navegacao.content if item.text)
+                    pwd_home = await sessao_mcp.call_tool("executar_comando", arguments={"comando": "pwd"})
+                    ls_home = await sessao_mcp.call_tool("executar_comando", arguments={"comando": "ls"})
+                    read_outside = await sessao_mcp.call_tool("ler_arquivo", arguments={"arquivo": arquivo_externo})
+                    ls_texto = "".join(item.text for item in ls_home.content if item.text)
+                    read_texto = "".join(item.text for item in read_outside.content if item.text)
+                    return saida_nav, "".join(item.text for item in pwd_home.content if item.text), ls_texto, read_texto
+
+        nav_home, pwd_home, ls_home, read_fora_home = asyncio.run(retorno_home_mcp_real())
+        assert f"CWD: {raiz}" in nav_home and f"SESSION_HOME: {raiz}" in nav_home
+        assert f"ALLOWED_ROOTS: {projeto}" in nav_home
+        assert os.path.realpath(pwd_home) == os.path.realpath(raiz)
+        assert "Nmap.ip" in ls_home and "fora.txt" in ls_home
+        assert "ALLOWED_ROOTS" in read_fora_home
 
         # Teste 7: falha retorna erro observável; corrigir o caminho funciona sem retry cego.
         falha = servidor_mcp.ler_arquivo("ausente.py")
@@ -345,13 +671,15 @@ def testar_continuidade_diretorio_memoria_e_recuperacao():
             persistido = f.read()
         assert "AIza" not in persistido and "API_KEY" not in persistido
 
-    servidor_mcp.definir_diretorio(cwd_original)
+    servidor_mcp.configurar_espaco(cwd_original, cwd_original)
     print("  ✔ cd, ls, leitura relativa, contexto, recuperação e restauração persistente: PASSOU")
 
 
 def testar_permissoes():
     print("🧪 Testando níveis de permissão e classificação de comandos...")
+    raizes_anteriores = list(chat.RAIZES_CAMINHO_AUTORIZADAS)
     with tempfile.TemporaryDirectory() as pasta:
+        chat.configurar_raizes_caminho([pasta])
         assert chat.classificar_comando_shell("ls", pasta) == "leitura"
         assert chat.classificar_comando_shell("ls -la", pasta) == "leitura"
         assert chat.classificar_comando_shell("ls /", pasta) == "importante"
@@ -369,6 +697,7 @@ def testar_permissoes():
         with open(os.path.join(pasta, "existente.txt"), "w", encoding="utf-8") as f:
             f.write("x")
         assert chat.classificar_comando_shell("echo oi > existente.txt", pasta) == "importante"
+    chat.configurar_raizes_caminho(raizes_anteriores)
     assert not chat.precisa_confirmacao("restrita", "leitura")
     assert not chat.precisa_confirmacao("media", "rotina")
     assert chat.precisa_confirmacao("restrita", "rotina")
@@ -376,7 +705,9 @@ def testar_permissoes():
     assert chat.precisa_confirmacao("restrita", "importante")
     assert not chat.precisa_confirmacao("total", "destrutiva")
     assert chat.classificar_acao("comando_remoto_esp32", {}) == "importante"
-    assert chat.classificar_acao("definir_diretorio", {"pasta": "/tmp"}) == "importante"
+    assert chat.classificar_acao("definir_diretorio", {"pasta": "/tmp"}) == "rotina"
+    assert chat.classificar_acao("definir_diretorio", {"pasta": "/tmp", "adicionar_raiz": True}) == "importante"
+    assert not chat.precisa_confirmacao("media", chat.classificar_acao("definir_diretorio", {"pasta": "/tmp"}))
 
     sessao = chat.Sessao()
     config = {}
@@ -396,17 +727,62 @@ def testar_permissoes():
         cwd_original = os.getcwd()
         try:
             os.chdir(workspace)
-            servidor_mcp.definir_diretorio(workspace)
-            assert "fora da pasta de trabalho" in servidor_mcp.ler_arquivo(arquivo).lower()
-            assert "fora da pasta de trabalho" in servidor_mcp.listar_arquivos(externo).lower()
-            assert "fora da pasta de trabalho" in servidor_mcp.procurar_arquivos("segredo", externo).lower()
+            servidor_mcp.configurar_espaco(workspace, workspace)
+            assert "raiz autorizada" in servidor_mcp.ler_arquivo(arquivo).lower()
+            assert "raiz autorizada" in servidor_mcp.listar_arquivos(externo).lower()
+            assert "raiz autorizada" in servidor_mcp.procurar_arquivos("segredo", externo).lower()
             link = os.path.join(workspace, "atalho")
             os.symlink(externo, link)
-            assert "fora da pasta de trabalho" in servidor_mcp.listar_arquivos(link).lower()
+            assert "raiz autorizada" in servidor_mcp.listar_arquivos(link).lower()
         finally:
             os.chdir(cwd_original)
-            servidor_mcp.definir_diretorio(cwd_original)
+            servidor_mcp.configurar_espaco(cwd_original, cwd_original)
     print("  ✔ Ferramentas de leitura bloqueiam caminhos e links fora da pasta: PASSOU")
+
+
+def testar_cwd_raiz_projeto_e_raizes_autorizadas():
+    print("🧪 Testando CWD, PROJECT_ROOT e ALLOWED_ROOTS separados...")
+    cwd_original = servidor_mcp._obter_pasta_trabalho()
+    with tempfile.TemporaryDirectory() as temp:
+        raiz = os.path.join(temp, "Nmap.ip")
+        cwd = os.path.join(raiz, "setup_ia")
+        externo = os.path.join(temp, "privado")
+        os.makedirs(cwd)
+        os.makedirs(externo)
+        open(os.path.join(raiz, ".git"), "w").close()
+        with open(os.path.join(raiz, "main.py"), "w", encoding="utf-8") as f:
+            f.write("def principal(): return True\n")
+        with open(os.path.join(cwd, "chave_salva"), "w", encoding="utf-8") as f:
+            f.write("config = 'ficticia'\n")
+        with open(os.path.join(externo, "segredo.txt"), "w", encoding="utf-8") as f:
+            f.write("fora da raiz")
+
+        assert chat.detectar_raiz_projeto(cwd) == os.path.realpath(raiz)
+        servidor_mcp.configurar_espaco(cwd, raiz)
+        chat.configurar_raizes_caminho([raiz])
+        assert servidor_mcp._obter_pasta_trabalho() == os.path.realpath(cwd)
+        assert servidor_mcp.PROJECT_ROOT == os.path.realpath(raiz)
+        assert os.path.realpath(raiz) in servidor_mcp.ALLOWED_ROOTS
+        assert "chave_salva" in servidor_mcp.listar_arquivos(".")
+        assert "main.py" in servidor_mcp.listar_arquivos("..")
+        assert chat.classificar_comando_shell("ls ..", cwd) == "leitura"
+        assert chat.classificar_comando_shell(f"ls {externo}", cwd) == "importante"
+        assert "principal" in servidor_mcp.ler_arquivo("../main.py")
+        assert "ficticia" in servidor_mcp.ler_arquivo("chave_salva")
+        assert "chave_salva" in servidor_mcp.procurar_arquivos("chave_salva", "..")
+        assert "CWD:" in servidor_mcp.definir_diretorio("..")
+        assert servidor_mcp._obter_pasta_trabalho() == os.path.realpath(raiz)
+        servidor_mcp.definir_diretorio(cwd)
+
+        erro_leitura = servidor_mcp.ler_arquivo(os.path.join(externo, "segredo.txt"))
+        erro_lista = servidor_mcp.listar_arquivos(externo)
+        assert "ALLOWED_ROOTS" in erro_leitura and "ALLOWED_ROOTS" in erro_lista
+        link = os.path.join(cwd, "atalho_externo")
+        os.symlink(externo, link)
+        assert "ALLOWED_ROOTS" in servidor_mcp.listar_arquivos(link)
+    servidor_mcp.configurar_espaco(cwd_original, cwd_original)
+    chat.configurar_raizes_caminho([cwd_original])
+    print("  ✔ Acesso ao pai e a arquivos irmãos dentro do projeto, sem liberar caminhos externos: PASSOU")
 
 
 def testar_menu_permissao_com_setas():
@@ -641,14 +1017,18 @@ if __name__ == "__main__":
     print("==========================================")
     testar_mcp_ferramentas()
     testar_redacao_de_valores_e_leitura_paginada()
+    testar_diagnostico_visual_terminal()
+    testar_modos_de_saida_e_erros_de_ferramenta()
     testar_diretorio_de_trabalho()
     testar_tamanhos_e_mensagens()
     testar_comandos_ls_diretos()
     testar_auto_modelo_e_esforco()
     testar_conversao_responses_api()
     testar_intencao_entrar_pasta()
+    testar_navegacao_session_home_e_pwd()
     testar_continuidade_diretorio_memoria_e_recuperacao()
     testar_permissoes()
+    testar_cwd_raiz_projeto_e_raizes_autorizadas()
     testar_menu_permissao_com_setas()
     testar_login_chatgpt_local()
     testar_codex_tool_bridge()

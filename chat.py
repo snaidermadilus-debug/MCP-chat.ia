@@ -14,6 +14,7 @@ import urllib.error
 import unicodedata
 import contexto as contexto_modulo
 import redacao as redacao_modulo
+import diagnostico_visual
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cofre  # cofre criptografado das chaves de API (cofre.py)
@@ -60,6 +61,7 @@ except ImportError:
 VERSAO = "2.8.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TERMUX_HOME = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
 
 # ── Paleta de Cores ────────────────────────────────────────────────────────────
 LARANJA = "#d97757"        # IA: texto das respostas + identidade TuxAssist
@@ -112,6 +114,8 @@ CONFIG_FILE = os.path.join(BASE_DIR, "tuxassist_config.json")
 CONFIG_LEGADO = "tuxassist_config.json"
 PROVEDORES = cofre.PROVEDORES
 MODELOS_OPENAI_DISPONIVEIS = []
+RAIZES_CAMINHO_AUTORIZADAS = []
+SESSION_HOME_CAMINHO = ""
 
 SPINNER_NOME = "dots"
 try:
@@ -151,7 +155,9 @@ COMANDOS = {
     "/esforco": "esforço automático ou manual [auto|baixo|medio|alto]",
     "/auto": "seleciona esforço e modelo automaticamente por pedido",
     "/pasta": "define a pasta de trabalho [caminho] (aliases: /workspace, /parta)",
+    "/saida": "modo de saída [normal|diagnostico|depuracao]",
     "/permissao": "configura permissões [total|media|restrita] [permanente]",
+    "/debug": "atalho para /saida depuracao",
     "/tools": "lista as ferramentas MCP conectadas",
     "/status": "mostra provedor, modelo, modo, tempo e uso estimado",
     "/modo": "atalho legado: alterna entre permissão total e restrita",
@@ -192,6 +198,7 @@ class Sessao:
         self.ultimo_nivel_auto = ""
         self.ultimo_resultado = ""
         self.ferramentas = []
+        self.modo_saida = "normal"
 
 
 _SEGREDOS = set()
@@ -212,6 +219,20 @@ def redigir(texto):
     for s in sorted(_SEGREDOS, key=len, reverse=True):
         texto = texto.replace(s, "[REDACTED]")
     return redacao_modulo.redigir_conteudo(texto)
+
+
+def pedido_de_diagnostico_visual(texto, arquivo_ativo=False):
+    """Detecta pedidos de revisão/correção de código sem tratar conversa geral como auditoria."""
+    normalizado = str(texto or "").lower()
+    verbo = re.search(r"\b(analis\w*|diagn[oó]stic\w*|audit\w*|revis\w*|debug\w*|depur\w*|corrig\w*|corrij\w*|verific\w*|test\w*)\b", normalizado)
+    alvo = re.search(r"\b(c[oó]dig\w*|arquivo\w*|script\w*|fun[cç][aã]o\w*|bug\w*|erro\w*|program\w*)\b", normalizado)
+    return bool(verbo and (alvo or arquivo_ativo))
+
+
+def mostrar_resposta_diagnostica(resposta):
+    """Exibe cartões coloridos; se o modelo não seguiu o formato, conserva resposta Markdown."""
+    if not diagnostico_visual.renderizar_resposta(console, resposta):
+        console.print(Markdown(str(resposta or ""), style=LARANJA, code_theme="monokai"))
 
 
 def contem_chave(texto):
@@ -308,7 +329,7 @@ def guardar_chave(config, provedor, chave):
         return False
 
 
-def banner(provedor=None, modelo=None):
+def banner(provedor=None, modelo=None, session_home=None):
     larga = console.width >= 70
 
     dicas = Table.grid(padding=(0, 0))
@@ -328,6 +349,8 @@ def banner(provedor=None, modelo=None):
         nome_motor = "CODEX" if provedor == "openai" else provedor.upper()
         info.add_row(f"[{CINZA}]modelo:[/] {escape(nome_motor)} · {escape(modelo)}")
     info.add_row(f"[{CINZA}]cwd:[/]    {escape(os.getcwd())}")
+    if session_home:
+        info.add_row(f"[{CINZA}]sessão:[/] {escape(session_home)}")
 
     esquerda = Table.grid(padding=(0, 0))
     esquerda.add_column()
@@ -921,6 +944,7 @@ async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo
                 f"Permissão: <b>{permissao_str}</b> | "
                 f"Raciocínio: <b>{esforco_str}</b> | "
                 f"Engine: <b>{provedor.upper()}</b> ({modelo}) | "
+                f"CWD: <b>{os.getcwd()}</b> | "
                 f"Digite <b>/help</b> para ajuda"
             )
 
@@ -990,7 +1014,7 @@ def mostrar_ferramenta(nome, args):
     else:
         partes = ", ".join(f"{k}={repr(v)[:40]}" for k, v in itens)
 
-    partes = partes.replace("\n", " ")[:80]
+    partes = redigir(partes.replace("\n", " "))[:120]
     label = TOOL_LABEL.get(nome, nome)
     console.print(f"[{LARANJA_SUAVE}]◆[/] [bold {BRANCO}]{escape(label)}[/][{CINZA}]({escape(partes)})[/]")
 
@@ -1003,7 +1027,7 @@ def mostrar_resultado(texto, max_linhas=4):
     linhas_exibidas = linhas if max_linhas is None else linhas[:max_linhas]
     for i, linha in enumerate(linhas_exibidas):
         prefixo = "  ⎿  " if i == 0 else "     "
-        conteudo = prefixo + (linha if max_linhas is None else linha[:150])
+        conteudo = prefixo + linha
         console.print(f"[{cor}]{escape(conteudo)}[/]", highlight=False)
     if max_linhas is not None and len(linhas) > max_linhas:
         console.print(f"[{CINZA}]     … +{len(linhas) - max_linhas} linhas (/ultimo mostra tudo)[/]")
@@ -1082,7 +1106,17 @@ INSTRUCOES = (
     "3a. ARQUIVOS COM SEGREDOS: O marcador [SEGREDO REDIGIDO] indica que somente o valor sensível foi ocultado intencionalmente. "
     "A estrutura e o restante do código foram preservados; analise sintaxe, lógica, imports e configuração normalmente. "
     "Nunca peça que o usuário revele o valor nem invente o conteúdo oculto. Se o marcador aparecer na resposta, examine o restante recebido.\n"
+    "3b. DIAGNÓSTICO VISUAL DE CÓDIGO: Ao analisar código, apresente cada achado em um bloco próprio, usando exatamente um cabeçalho por item: "
+    "🔴 ERRO CONFIRMADO — caminho/arquivo:linha; 🟡 PONTO DE ATENÇÃO — caminho/arquivo:linha; "
+    "🔵 INFORMAÇÃO TÉCNICA — caminho/arquivo; 🔹 DEPENDÊNCIA EXTERNA — caminho/arquivo; "
+    "⚪ INFORMAÇÃO INSUFICIENTE — motivo; 🟢 VERIFICADO — caminho/arquivo:linha. "
+    "Em cada bloco inclua Tipo, Trecho, Explicação, Impacto e Solução sugerida/Recomendação. Use trecho literal curto. "
+    "Só marque erro confirmado com evidência concreta; procure definições em módulos relacionados antes de declarar função/variável ausente. "
+    "Se não puder verificar, marque informação insuficiente ou dependência externa. Só use verde depois de executar a verificação e dizer qual foi. Não altere arquivos por avisos sem autorização.\n"
     "4. EXECUÇÃO DIRETA: Para rodar comandos, compilar ou testar, NUNCA diga para o usuário digitar. USE 'executar_comando' diretamente.\n"
+    "4a. RAÍZES E PROJETO: Diferencie SESSION_HOME (destino de navegação, sem acesso geral a arquivos), CWD (base de caminhos relativos), PROJECT_ROOT e ALLOWED_ROOTS (limites de acesso a arquivos). "
+    "Ao analisar um projeto, informe o CWD, identifique a raiz pelo contexto/marcadores e liste arquivos relacionados em subpastas autorizadas. "
+    "Use caminhos relativos ao CWD; `..` é permitido somente quando o destino está dentro de uma ALLOWED_ROOT. Se um caminho for bloqueado, examine a raiz autorizada e normalize/recalcule o caminho antes de tentar novamente; não repita o mesmo caminho bloqueado.\n"
     "5. NAVEGAÇÃO DE PASTAS: Quando o usuário pedir apenas para entrar, mudar ou acessar uma pasta, "
     "não liste arquivos, não execute Bash/Git e não faça análise. A troca de diretório é a ação completa; "
     "responda brevemente e aguarde o próximo pedido. Se o caminho não estiver claro, pergunte qual é.\n"
@@ -1102,16 +1136,82 @@ COMANDOS_DESTRUTIVOS = {"rm", "rmdir", "unlink", "shred", "wipe", "truncate", "d
 OPERADORES_SHELL = set(";&|<>")
 
 
-def _caminho_no_workspace(caminho, cwd=None):
+def _caminho_no_workspace(caminho, cwd=None, raizes_autorizadas=None):
     if any(caractere in str(caminho) for caractere in "$*?[]"):
         return False
     cwd = os.path.realpath(cwd or os.getcwd())
     caminho = os.path.expanduser(caminho)
     alvo = os.path.realpath(caminho if os.path.isabs(caminho) else os.path.join(cwd, caminho))
+    if raizes_autorizadas is not None:
+        raizes = raizes_autorizadas
+    elif RAIZES_CAMINHO_AUTORIZADAS:
+        raizes = RAIZES_CAMINHO_AUTORIZADAS
+    elif eh_pasta_de_navegacao(cwd):
+        raizes = []
+    else:
+        raizes = [cwd]
+    for raiz in raizes:
+        try:
+            if os.path.commonpath((os.path.realpath(raiz), alvo)) == os.path.realpath(raiz):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def eh_pasta_de_navegacao(caminho):
+    """Diretório que aceita navegação, sem convertê-lo em raiz de arquivos."""
+    destino = os.path.realpath(os.path.expanduser(str(caminho)))
+    if destino == SESSION_HOME_CAMINHO:
+        return True
     try:
-        return os.path.commonpath((cwd, alvo)) == cwd
+        return os.path.commonpath((TERMUX_HOME, destino)) == TERMUX_HOME
     except ValueError:
         return False
+
+
+def pasta_pode_receber_autorizacao_temporaria(caminho, raizes=None):
+    """Evita conceder leitura automática ao Home inteiro ou duplicar uma raiz já autorizada."""
+    atual = os.path.realpath(os.path.expanduser(str(caminho)))
+    if atual == TERMUX_HOME or not eh_pasta_de_navegacao(atual):
+        return False
+    for raiz in RAIZES_CAMINHO_AUTORIZADAS if raizes is None else raizes:
+        try:
+            if os.path.commonpath((os.path.realpath(raiz), atual)) == os.path.realpath(raiz):
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def configurar_raizes_caminho(raizes):
+    global RAIZES_CAMINHO_AUTORIZADAS
+    RAIZES_CAMINHO_AUTORIZADAS = list(dict.fromkeys(
+        caminho for caminho in (os.path.realpath(os.path.expanduser(r)) for r in raizes)
+        if os.path.isdir(caminho) and caminho != TERMUX_HOME
+    ))
+
+
+def configurar_session_home(caminho):
+    global SESSION_HOME_CAMINHO
+    SESSION_HOME_CAMINHO = os.path.realpath(os.path.expanduser(caminho)) if caminho else ""
+
+
+def resolver_destino_cd(caminho, cwd=None):
+    """Resolve cd, tilde e $HOME sem expandir variáveis arbitrárias de shell."""
+    valor = str(caminho or "").strip()
+    if not valor or valor in ("$HOME", "${HOME}", "~"):
+        return TERMUX_HOME
+    if valor.startswith("$HOME/"):
+        valor = os.path.join(TERMUX_HOME, valor[len("$HOME/"):])
+    elif valor.startswith("${HOME}/"):
+        valor = os.path.join(TERMUX_HOME, valor[len("${HOME}/"):])
+    elif valor.startswith("~/"):
+        valor = os.path.join(TERMUX_HOME, valor[2:])
+    else:
+        valor = os.path.expanduser(valor)
+    base = os.path.realpath(cwd or os.getcwd())
+    return os.path.realpath(valor if os.path.isabs(valor) else os.path.join(base, valor))
 
 
 def _operadores_shell(comando):
@@ -1157,6 +1257,11 @@ def classificar_comando_shell(comando, cwd=None):
         return "importante"
 
     executavel = os.path.basename(args[0])
+    if executavel == "cd" and len(args) <= 2:
+        destino_cd = resolver_destino_cd(args[1] if len(args) == 2 else "", cwd)
+        if eh_pasta_de_navegacao(destino_cd) or _caminho_no_workspace(destino_cd, cwd):
+            return "rotina"
+        return "importante"
     if executavel in COMANDOS_DESTRUTIVOS:
         return "destrutiva"
     if executavel == "find" and any(arg in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for arg in args[1:]):
@@ -1180,7 +1285,7 @@ def classificar_comando_shell(comando, cwd=None):
         return "importante"
     if executavel == "find":
         return "importante"
-    # Somente listagem local e consultas sem argumentos são seguras sem confirmação.
+    # Listagens nas raízes autorizadas são leitura; caminhos externos seguem exigindo confirmação.
     # Leitores de conteúdo, buscas, ambiente e ferramentas com caminhos podem expor
     # arquivos fora da pasta de trabalho, então exigem autorização explícita.
     if executavel == "ls":
@@ -1221,7 +1326,7 @@ def classificar_acao(nome, args):
     if nome in ("listar_arquivos", "ler_arquivo", "procurar_arquivos"):
         return "leitura"
     if nome == "definir_diretorio":
-        return "importante"
+        return "importante" if args.get("adicionar_raiz") or args.get("definir_projeto") else "rotina"
     if nome == "executar_comando":
         return classificar_comando_shell(args.get("comando", ""))
     # A ferramenta remota e qualquer ferramenta não reconhecida podem ter efeitos laterais.
@@ -1325,19 +1430,20 @@ def texto_da_ferramenta(resultado):
     return texto if texto else "(sem saída)"
 
 
-async def executar_ferramenta(session, nome, args, sessao, status=None):
+async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_saida=False):
+    modo_saida = getattr(sessao, "modo_saida", "normal")
     if isinstance(args, str):
         try:
             args = json.loads(args) if args else {}
         except Exception as e:
-            mostrar_ferramenta(nome, args)
             texto = f"Erro nos argumentos da ferramenta: {e}"
-            mostrar_resultado(texto)
+            msg_erro(f"Argumentos inválidos para {TOOL_LABEL.get(nome, nome)}: {redigir(str(e))} (use /ultimo para detalhes)")
             sessao.ultimo_resultado = texto
             return texto
 
     args = dict(args or {})
-    mostrar_ferramenta(nome, args)
+    if modo_saida in ("diagnostico", "depuracao"):
+        mostrar_ferramenta(nome, args)
     tipo_acao = classificar_acao(nome, args)
     nivel = sessao.permissao if sessao.permissao in PERMISSOES else "restrita"
     if precisa_confirmacao(nivel, tipo_acao):
@@ -1348,7 +1454,7 @@ async def executar_ferramenta(session, nome, args, sessao, status=None):
             status.iniciar()
         if not autorizado:
             texto = "O usuário negou a execução desta ação."
-            mostrar_resultado(texto)
+            msg_erro(texto)
             sessao.ultimo_resultado = texto
             return texto
 
@@ -1359,18 +1465,24 @@ async def executar_ferramenta(session, nome, args, sessao, status=None):
             try:
                 partes_cd = shlex.split(str(args.get("comando", "")))
                 if len(partes_cd) in (1, 2) and partes_cd[0] == "cd":
-                    comando_cd = partes_cd[1] if len(partes_cd) == 2 else os.path.expanduser("~")
+                    comando_cd = partes_cd[1] if len(partes_cd) == 2 else ""
             except ValueError:
                 pass
         if comando_cd is not None:
-            destino_cd = os.path.realpath(os.path.expanduser(comando_cd))
+            destino_cd = resolver_destino_cd(comando_cd)
             resultado = await session.call_tool("definir_diretorio", arguments={"pasta": destino_cd})
             texto = texto_da_ferramenta(resultado)
             houve_erro = bool(getattr(resultado, "isError", False))
             if not getattr(resultado, "isError", False) and not texto.startswith("Erro"):
-                os.chdir(destino_cd)
-                if getattr(sessao, "contexto", None):
-                    sessao.contexto.definir_cwd(destino_cd)
+                verificacao = await session.call_tool("executar_comando", arguments={"comando": "pwd"})
+                pwd_real = texto_da_ferramenta(verificacao).strip()
+                if (getattr(verificacao, "isError", False) or os.path.realpath(pwd_real) != destino_cd):
+                    houve_erro = True
+                    texto = f"Navegação não confirmada por pwd: {pwd_real}"
+                else:
+                    os.chdir(destino_cd)
+                    if getattr(sessao, "contexto", None):
+                        sessao.contexto.definir_cwd(destino_cd)
         else:
             resultado = await session.call_tool(nome, arguments=args)
             texto = texto_da_ferramenta(resultado)
@@ -1380,11 +1492,21 @@ async def executar_ferramenta(session, nome, args, sessao, status=None):
         texto = f"Erro na ferramenta: {erro_mcp}"
 
     texto = redigir(texto)
+    if nome == "ler_arquivo" and not texto.startswith(("Erro", "Leitura bloqueada", "O arquivo parece binário")):
+        sessao.modo_diagnostico_turno = True
     comando = args.get("comando", "")
-    listagem_completa = nome == "listar_arquivos" or (
-        nome == "executar_comando" and isinstance(comando, str) and argumentos_ls_direto(comando) is not None
-    )
-    mostrar_resultado(texto, max_linhas=None if listagem_completa else 4)
+    falha = houve_erro or texto.lower().startswith(("erro", "falha", "o usuário negou", "leitura bloqueada", "o arquivo parece binário"))
+    codigo_retorno = re.search(r"\[código de retorno:\s*(-?\d+)\]", texto, re.IGNORECASE)
+    falha = falha or bool(codigo_retorno and int(codigo_retorno.group(1)) != 0)
+    if mostrar_saida or modo_saida == "depuracao":
+        if modo_saida == "depuracao":
+            mostrar_ferramenta(nome, args)
+        mostrar_resultado(texto, max_linhas=None)
+    elif modo_saida == "diagnostico":
+        mostrar_resultado(texto, max_linhas=None)
+    elif falha:
+        resumo = next((linha.strip() for linha in texto.splitlines() if linha.strip()), "A ferramenta retornou erro.")
+        msg_erro(f"{TOOL_LABEL.get(nome, nome)} falhou: {resumo[:180]} (use /ultimo para detalhes)")
     sessao.ultimo_resultado = texto
     contexto = getattr(sessao, "contexto", None)
     if contexto:
@@ -1425,9 +1547,13 @@ def mostrar_status(sessao, provedor, modelo):
         f"[{CINZA}]modelo:[/]            {escape(modelo)}",
         f"[{CINZA}]permissão:[/]         {permissao}",
         f"[{CINZA}]esforço raciocínio:[/] {sessao.esforco_raciocinio.upper()}",
+        f"[{CINZA}]saída:[/]             {escape(getattr(sessao, 'modo_saida', 'normal').upper())}",
         f"[{CINZA}]perfil automático:[/]  {escape(sessao.ultimo_nivel_auto or 'aguardando pedido')}",
         f"[{CINZA}]último modelo AUTO:[/] {escape(sessao.ultimo_modelo_auto or '(nenhum)')}",
         f"[{CINZA}]cwd:[/]               {escape(os.getcwd())}",
+        f"[{CINZA}]session home:[/]     {escape(getattr(sessao, 'contexto', None).estado.get('session_home', '(não definido)') if getattr(sessao, 'contexto', None) else '(não definido)')}",
+        f"[{CINZA}]project root:[/]      {escape(getattr(sessao, 'contexto', None).estado.get('projeto', '(não detectado)') if getattr(sessao, 'contexto', None) else '(não detectado)')}",
+        f"[{CINZA}]allowed roots:[/]     {escape(', '.join(RAIZES_CAMINHO_AUTORIZADAS) or '(nenhuma)')}",
         f"[{CINZA}]ferramentas MCP:[/]   {len(sessao.ferramentas)}",
         f"[{CINZA}]mensagens:[/]         {sessao.turnos}",
         f"[{CINZA}]tokens:[/]            ~{sessao.tokens} (estimativa)",
@@ -1480,12 +1606,33 @@ def podar_historico_se_necessario(historico, limite_turnos=24):
 
 
 def validar_diretorio_trabalho(pasta):
-    caminho = os.path.realpath(os.path.expanduser(pasta))
+    cwd = os.path.realpath(os.getcwd())
+    expandido = os.path.expanduser(str(pasta))
+    caminho = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(cwd, expandido))
     if not os.path.isdir(caminho):
-        raise ValueError(f"A pasta não existe ou não é um diretório: {caminho}")
+        raise ValueError(
+            f"A pasta '{pasta}' não existe ou não é um diretório. CWD atual: '{cwd}'. "
+            f"Caminho resolvido: '{caminho}'. Caminhos relativos são resolvidos a partir do CWD atual."
+        )
     if not os.access(caminho, os.R_OK | os.X_OK):
         raise PermissionError(f"Sem permissão para acessar a pasta: {caminho}")
     return caminho
+
+
+def detectar_raiz_projeto(pasta):
+    """Encontra uma raiz de projeto até dois níveis acima, sem autorizar a home inteira."""
+    atual = os.path.realpath(os.path.expanduser(pasta))
+    inicio = atual
+    home = os.path.realpath(os.path.expanduser("~"))
+    marcadores = (".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "setup.py", "requirements.txt", "pom.xml")
+    for _ in range(3):
+        if (atual != home or inicio == home) and any(os.path.exists(os.path.join(atual, marcador)) for marcador in marcadores):
+            return atual
+        pai = os.path.dirname(atual)
+        if pai == atual:
+            break
+        atual = pai
+    return os.path.realpath(pasta)
 
 
 def resolver_diretorio_inicial(config, pasta_padrao=None):
@@ -1499,6 +1646,11 @@ def resolver_diretorio_inicial(config, pasta_padrao=None):
     return validar_diretorio_trabalho(pasta_padrao or BASE_DIR)
 
 
+def capturar_session_home():
+    """Captura o diretório do processo no início desta execução, sem usar estado persistido."""
+    return validar_diretorio_trabalho(os.getcwd())
+
+
 def extrair_argumento_comando_pasta(texto):
     """Aceita /pasta, /workspace e a variante digitada /parta."""
     correspondencia = re.match(r"^/(?:pasta|workspace|parta)(?:\s+(.*))?$", texto.strip(), re.IGNORECASE)
@@ -1509,6 +1661,13 @@ def eh_comando_ultimo(texto):
     """Reconhece /ultimo mesmo quando o usuário acrescenta instruções como 'mostra tudo'."""
     partes = texto.strip().lower().split(maxsplit=1)
     return bool(partes and partes[0] == "/ultimo")
+
+
+def normalizar_modo_saida(valor):
+    valor = str(valor or "").strip().lower()
+    valor = "".join(c for c in unicodedata.normalize("NFD", valor) if unicodedata.category(c) != "Mn")
+    aliases = {"normal": "normal", "diagnostico": "diagnostico", "diagnostico tecnico": "diagnostico", "debug": "depuracao", "depuracao": "depuracao", "depurar": "depuracao"}
+    return aliases.get(valor)
 
 
 def argumentos_ls_direto(texto):
@@ -1539,6 +1698,37 @@ def extrair_pedido_navegacao(texto):
     return caminho.rstrip("!?,;").strip()
 
 
+def _normalizar_intencao_diretorio(texto):
+    texto = str(texto or "").strip().lower()
+    texto = "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+    texto = re.sub(r"[^a-z0-9./~]+", " ", texto).strip()
+    return re.sub(r"[.!?]+$", "", texto).strip()
+
+
+def classificar_intencao_diretorio(texto):
+    """Separa navegação ao Home do terminal, SESSION_HOME, subida e encerramento."""
+    normalizado = _normalizar_intencao_diretorio(texto)
+    if re.fullmatch(r"(?:(?:agora|por favor) )?(?:sair|sai|exit|quit|/exit|/quit|/sair|sair do tuxassist|sai do tuxassist|encerrar|encerra|encerre)(?: o programa| o tuxassist| o agente)?|(?:(?:agora|por favor) )?(?:fechar|fecha|feche)(?: o programa| o agente| o tuxassist)?", normalizado):
+        return "encerrar"
+    if re.search(r"\b(?:uma pasta|um diretorio|um nivel|para a pasta pai|para o diretorio pai|pasta pai|diretorio pai|cd \.\.)\b", normalizado):
+        return "pai"
+    if normalizado in {
+        "voltar para session home",
+        "voltar ao inicio da sessao",
+        "voltar para a pasta inicial",
+    }:
+        return "session_home"
+    if normalizado in {
+        "sair dessa pasta", "sair desta pasta", "sair daqui",
+        "voltar para o home", "voltar pro home", "voltar para home", "voltar pro home do termux",
+        "voltar para o home do termux", "voltar para o home do terminal",
+        "voltar para o inicio do terminal", "ir para o home", "vai para o home",
+        "quero sair do projeto", "sair do projeto",
+    }:
+        return "termux_home"
+    return None
+
+
 def extrair_cd_direto(texto):
     """Reconhece cd isolado (sem shell composto) para persistir o diretório real."""
     try:
@@ -1546,11 +1736,13 @@ def extrair_cd_direto(texto):
     except ValueError:
         return None
     if partes and partes[0] == "cd" and len(partes) <= 2:
-        return os.path.expanduser(partes[1]) if len(partes) == 2 else os.path.expanduser("~")
+        return resolver_destino_cd(partes[1] if len(partes) == 2 else "")
     return None
 
 
 async def main():
+    # SESSION_HOME é o diretório real de lançamento e não muda quando CWD muda.
+    session_home = capturar_session_home()
     config = carregar_config()
     pasta_salva = config.get("diretorio_trabalho")
     try:
@@ -1564,8 +1756,33 @@ async def main():
     sessao_prompt = criar_sessao_prompt()
     sessao = Sessao()
     contexto = contexto_modulo.ContextoTuxAssist(
-        os.path.join(BASE_DIR, "tuxassist_context.json"), pasta_inicial
+        os.path.join(BASE_DIR, "tuxassist_context.json"), pasta_inicial, session_home=session_home
     )
+    raiz_salva = config.get("raiz_projeto")
+    try:
+        raiz_projeto = validar_diretorio_trabalho(raiz_salva) if isinstance(raiz_salva, str) and raiz_salva else detectar_raiz_projeto(pasta_inicial)
+    except (OSError, ValueError):
+        raiz_projeto = detectar_raiz_projeto(pasta_inicial)
+    if raiz_projeto == TERMUX_HOME:
+        raiz_projeto = detectar_raiz_projeto(pasta_inicial)
+        if raiz_projeto == TERMUX_HOME:
+            raiz_projeto = validar_diretorio_trabalho(BASE_DIR)
+    contexto.definir_projeto(raiz_projeto)
+    raizes_config = config.get("raizes_autorizadas", [])
+    if not isinstance(raizes_config, list):
+        raizes_config = []
+    raizes_base = [r for r in (raiz_projeto, pasta_inicial) if r not in {session_home, TERMUX_HOME}]
+    raizes_persistidas = [
+        validar_diretorio_trabalho(r) for r in raizes_config
+        if isinstance(r, str) and os.path.isdir(os.path.expanduser(r))
+        and os.path.realpath(os.path.expanduser(r)) != TERMUX_HOME
+    ]
+    raizes_autorizadas = list(dict.fromkeys(
+        raizes_base + raizes_persistidas
+    ))
+    contexto.definir_raizes_autorizadas(raizes_autorizadas)
+    configurar_raizes_caminho(raizes_autorizadas)
+    configurar_session_home(session_home)
     sessao.contexto = contexto
     esforco_salvo = config.get("esforco_raciocinio", "auto")
     if esforco_salvo in ("auto", "baixo", "medio", "alto"):
@@ -1575,12 +1792,21 @@ async def main():
     sessao.permissao = permissao_salva if permissao_salva in PERMISSOES else "restrita"
 
     os.system("clear")
-    banner(provedor, modelo)
+    banner(provedor, modelo, session_home)
 
     console.print(f"[{CINZA}]Conectando ao servidor MCP e preparando ferramentas...[/]")
     server_params = StdioServerParameters(
         command=sys.executable,
-        args=[os.path.join(BASE_DIR, "servidor_mcp.py")]
+        args=[os.path.join(BASE_DIR, "servidor_mcp.py")],
+        cwd=pasta_inicial,
+        env={
+            **os.environ,
+            "TUXASSIST_CWD": pasta_inicial,
+            "TUXASSIST_PROJECT_ROOT": raiz_projeto,
+            "TUXASSIST_ALLOWED_ROOTS": os.pathsep.join(raizes_autorizadas),
+            "TUXASSIST_SESSION_HOME": session_home,
+            "TUXASSIST_TERMUX_HOME": TERMUX_HOME,
+        },
     )
 
     async with stdio_client(server_params) as (read, write):
@@ -1630,16 +1856,41 @@ async def main():
                 sessao.turnos = 0
                 sessao.tokens = 0
 
-            async def trocar_diretorio(nova_pasta):
+            async def trocar_diretorio(nova_pasta, autorizar_raiz=False):
                 nova_pasta = validar_diretorio_trabalho(nova_pasta)
+                argumentos_diretorio = {
+                    "pasta": nova_pasta,
+                    "adicionar_raiz": autorizar_raiz,
+                    "definir_projeto": autorizar_raiz,
+                }
+                acao_diretorio = classificar_acao("definir_diretorio", argumentos_diretorio)
+                if (precisa_confirmacao(sessao.permissao, acao_diretorio)
+                        and not autorizar_acao("definir_diretorio", argumentos_diretorio, acao_diretorio, sessao)):
+                    raise PermissionError("Navegação cancelada pela política de permissões.")
                 resposta = await session.call_tool(
-                    "definir_diretorio", arguments={"pasta": nova_pasta}
+                    "definir_diretorio", arguments=argumentos_diretorio
                 )
                 texto_resposta = texto_da_ferramenta(resposta)
                 if getattr(resposta, "isError", False) or texto_resposta.startswith("Erro"):
                     raise RuntimeError(texto_resposta)
+                verificacao = await session.call_tool("executar_comando", arguments={"comando": "pwd"})
+                caminho_confirmado = texto_da_ferramenta(verificacao).strip()
+                if (getattr(verificacao, "isError", False) or caminho_confirmado.startswith("Erro")
+                        or os.path.realpath(caminho_confirmado) != nova_pasta):
+                    raise RuntimeError(f"A navegação não foi confirmada por pwd. Retorno: {caminho_confirmado}")
                 os.chdir(nova_pasta)
+                if os.path.realpath(os.getcwd()) != nova_pasta:
+                    raise RuntimeError(f"O processo local não confirmou o diretório: {os.getcwd()}")
                 config["diretorio_trabalho"] = nova_pasta
+                if autorizar_raiz:
+                    contexto.definir_projeto(nova_pasta)
+                    config["raiz_projeto"] = nova_pasta
+                    raizes_config = config.get("raizes_autorizadas", [])
+                    if not isinstance(raizes_config, list):
+                        raizes_config = []
+                    config["raizes_autorizadas"] = list(dict.fromkeys(raizes_config + [nova_pasta]))
+                    contexto.definir_raizes_autorizadas(config["raizes_autorizadas"])
+                    configurar_raizes_caminho(config["raizes_autorizadas"])
                 salvar_config(config)
                 contexto.definir_cwd(nova_pasta)
                 contexto.registrar_operacao("definir_diretorio", f"Diretório de trabalho: {nova_pasta}")
@@ -1651,6 +1902,21 @@ async def main():
                     {"role": "assistant", "content": "Entendido; vou usar esse diretório nas próximas operações."},
                 ])
                 return nova_pasta
+
+            async def autorizar_leitura_temporaria_da_pasta_atual():
+                """Concede leitura apenas nesta sessão quando o usuário pediu análise da pasta atual."""
+                atual = os.path.realpath(os.getcwd())
+                if not pasta_pode_receber_autorizacao_temporaria(atual):
+                    return False
+                args = {"pasta": atual, "adicionar_raiz": True, "somente_leitura": True}
+                resultado = await session.call_tool("definir_diretorio", arguments=args)
+                texto = texto_da_ferramenta(resultado)
+                if getattr(resultado, "isError", False) or not texto.startswith("CWD:"):
+                    raise PermissionError(texto or "A ferramenta não confirmou a autorização temporária de leitura.")
+                if atual not in RAIZES_CAMINHO_AUTORIZADAS:
+                    configurar_raizes_caminho(RAIZES_CAMINHO_AUTORIZADAS + [atual])
+                contexto.adicionar_raiz_temporaria_leitura(atual)
+                return True
 
             print("\a", end="")
             console.print(f"[{VERDE_OK}]✔[/] Conectado via [bold]{escape(provedor.upper())}[/] "
@@ -1669,14 +1935,34 @@ async def main():
                 if not texto_cmd:
                     continue
 
-                if cmd in ["sair", "exit", "quit", "/exit", "/quit", "/sair"]:
+                intencao_diretorio = classificar_intencao_diretorio(texto_cmd)
+                if intencao_diretorio == "encerrar":
                     console.print(f"\n[{LARANJA}]✻[/] Desligando o TuxAssist... Falou!")
                     break
+
+                if intencao_diretorio in ("termux_home", "session_home", "pai"):
+                    destino = {
+                        "termux_home": TERMUX_HOME,
+                        "session_home": session_home,
+                        "pai": "..",
+                    }[intencao_diretorio]
+                    try:
+                        nova_pasta = await trocar_diretorio(destino)
+                        rotulo = {
+                            "termux_home": "Home do terminal",
+                            "session_home": "Diretório inicial da sessão",
+                            "pai": "Pasta pai",
+                        }[intencao_diretorio]
+                        msg_sucesso(f"{rotulo} confirmado por pwd: {nova_pasta}")
+                    except Exception as erro:
+                        msg_erro(f"Não foi possível confirmar a navegação: {erro}")
+                    console.print()
+                    continue
 
                 if cmd in ["/limpar", "limpar", "/clear", "clear"]:
                     resetar_conversa()
                     os.system("clear")
-                    banner(provedor, modelo)
+                    banner(provedor, modelo, session_home)
                     msg_sucesso("Conversa limpa — memória zerada")
                     console.print()
                     continue
@@ -1730,6 +2016,7 @@ async def main():
                             "executar_comando",
                             {"comando": shlex.join(argumentos_ls)},
                             sessao,
+                            mostrar_saida=True,
                         )
                     except KeyboardInterrupt:
                         msg_sistema("Listagem interrompida pelo usuário.")
@@ -1748,7 +2035,7 @@ async def main():
                         cliente_gemini, config_gemini = preparar_gemini(api_key)
                     resetar_conversa()
                     os.system("clear")
-                    banner(provedor, modelo)
+                    banner(provedor, modelo, session_home)
                     print("\a", end="")
                     console.print(f"[{VERDE_OK}]✔[/] Trocado para [bold]{escape(provedor.upper())}[/] ([{CINZA}]{escape(modelo)}[/])\n")
                     continue
@@ -1760,7 +2047,7 @@ async def main():
                         console.print()
                         continue
                     try:
-                        nova_pasta = await trocar_diretorio(argumento_pasta)
+                        nova_pasta = await trocar_diretorio(argumento_pasta, autorizar_raiz=True)
                         msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
                     except Exception as erro:
                         msg_erro(f"Não foi possível alterar a pasta: {erro}")
@@ -1808,6 +2095,26 @@ async def main():
 
                 if cmd == "/status":
                     mostrar_status(sessao, provedor, modelo)
+                    continue
+
+                if cmd == "/debug":
+                    sessao.modo_saida = "normal" if sessao.modo_saida == "depuracao" else "depuracao"
+                    msg_sucesso(f"Modo de saída: {sessao.modo_saida.upper()}")
+                    console.print()
+                    continue
+
+                if cmd == "/saida" or cmd.startswith("/saida "):
+                    partes_saida = texto_cmd.split(maxsplit=1)
+                    if len(partes_saida) == 1:
+                        msg_sistema(f"Modo de saída atual: {sessao.modo_saida.upper()} · uso: /saida normal|diagnostico|depuracao")
+                    else:
+                        modo_escolhido = normalizar_modo_saida(partes_saida[1])
+                        if not modo_escolhido:
+                            msg_erro("Use /saida normal, /saida diagnostico ou /saida depuracao")
+                        else:
+                            sessao.modo_saida = modo_escolhido
+                            msg_sucesso(f"Modo de saída: {modo_escolhido.upper()}")
+                    console.print()
                     continue
 
                 if cmd == "/permissao" or cmd.startswith("/permissao "):
@@ -1932,6 +2239,7 @@ async def main():
                         await executar_ferramenta(
                             session, "executar_comando",
                             {"comando": texto_cmd[1:].strip()}, sessao,
+                            mostrar_saida=True,
 
                         )
                     except KeyboardInterrupt:
@@ -1944,12 +2252,23 @@ async def main():
                     console.print()
                     continue
 
+                if pedido_de_diagnostico_visual(user_input, bool(contexto.estado.get("arquivo_ativo"))):
+                    try:
+                        if await autorizar_leitura_temporaria_da_pasta_atual():
+                            msg_sistema(f"Leitura temporária autorizada para análise: {os.getcwd()} (somente leitura; não será salva).")
+                    except Exception as erro:
+                        msg_erro(f"Não consegui autorizar a leitura temporária da pasta: {erro}")
+                        console.print()
+                        continue
+
                 contexto.registrar_pedido(user_input)
 
                 n_gemini = len(historico_gemini)
                 n_openai = len(mensagens_openai)
                 sessao.turnos += 1
                 sessao.tokens += len(user_input) // 4
+                arquivo_ativo = bool(contexto.estado.get("arquivo_ativo"))
+                sessao.modo_diagnostico_turno = pedido_de_diagnostico_visual(user_input, arquivo_ativo)
                 duracao = 0.0
                 modo_auto = sessao.esforco_raciocinio == "auto"
                 if modo_auto:
@@ -1957,9 +2276,10 @@ async def main():
                     sessao.ultimo_nivel_auto = nivel_auto.upper()
                     sessao.ultimo_modelo_auto = modelo_turno
                     sessao.ultimo_esforco_auto = esforco_efetivo
-                    console.print(
-                        f"[{CINZA}]AUTO · {nivel_auto} · {modelo_turno} · esforço {esforco_efetivo}[/]"
-                    )
+                    if sessao.modo_saida in ("diagnostico", "depuracao"):
+                        console.print(
+                            f"[{CINZA}]AUTO · {nivel_auto} · {modelo_turno} · esforço {esforco_efetivo}[/]"
+                        )
                 else:
                     nivel_auto = ""
                     modelo_turno = modelo
@@ -2037,14 +2357,14 @@ async def main():
                                             texto_acumulado += pedaco
                                             status.contar(pedaco)
 
-                                            if not live_render:
+                                            if not live_render and not sessao.modo_diagnostico_turno:
                                                 live_render = Live(
                                                     Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"),
                                                     refresh_per_second=12,
-                                                    console=console
+                                                    console=console,
                                                 )
                                                 live_render.start()
-                                            else:
+                                            elif live_render:
                                                 live_render.update(Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"))
 
                                         if chunk.function_calls:
@@ -2130,14 +2450,14 @@ async def main():
                                         if status.ativo:
                                             status.parar()
                                         texto_acumulado += pedaco
-                                        if not live_render:
+                                        if not live_render and not sessao.modo_diagnostico_turno:
                                             live_render = Live(
                                                 Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"),
                                                 refresh_per_second=12,
-                                                console=console
+                                                console=console,
                                             )
                                             live_render.start()
-                                        else:
+                                        elif live_render:
                                             live_render.update(Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"))
 
                                 if api_key == "codex_app_server":
@@ -2211,6 +2531,9 @@ async def main():
                                         "name": f_name,
                                         "content": texto_resultado,
                                     })
+
+                        if getattr(sessao, "modo_diagnostico_turno", False):
+                            mostrar_resposta_diagnostica(texto_resp)
 
                         duracao = status.tempo
 

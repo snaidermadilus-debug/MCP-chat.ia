@@ -20,13 +20,16 @@ def _limpar(valor, limite=500):
 class ContextoTuxAssist:
     """Mantém CWD, projeto, arquivo ativo, tarefa e operações recentes."""
 
-    def __init__(self, caminho, cwd):
+    def __init__(self, caminho, cwd, session_home=None):
         self.caminho = caminho
         self._lock = threading.RLock()
+        # Autorizações concedidas para uma análise valem só nesta sessão e nunca são salvas.
+        self.raizes_temporarias_leitura = []
         self.estado = {
             "cwd": os.path.realpath(cwd), "projeto": os.path.realpath(cwd),
+            "session_home": os.path.realpath(session_home or cwd),
             "arquivo_ativo": "", "tarefa": "", "pendencias": [], "operacoes": [],
-            "pastas_listadas": [],
+            "pastas_listadas": [], "raizes_autorizadas": [],
         }
         self.carregar()
         self.definir_cwd(cwd, persistir=False)
@@ -44,6 +47,7 @@ class ContextoTuxAssist:
                 for x in salvo.get("operacoes", [])[-12:] if isinstance(x, dict)
             ]
             self.estado["pastas_listadas"] = [_limpar(x, 1000) for x in salvo.get("pastas_listadas", []) if isinstance(x, str)][-20:]
+            self.estado["raizes_autorizadas"] = [_limpar(x, 1000) for x in salvo.get("raizes_autorizadas", []) if isinstance(x, str)][-20:]
         except (OSError, ValueError, TypeError):
             pass
 
@@ -76,6 +80,28 @@ class ContextoTuxAssist:
                 self.estado["projeto"] = caminho
             if persistir:
                 self.salvar()
+
+    def definir_projeto(self, caminho, persistir=True):
+        caminho = os.path.realpath(os.path.expanduser(caminho))
+        if not os.path.isdir(caminho):
+            raise ValueError(f"Raiz do projeto inválida: {caminho}")
+        with self._lock:
+            self.estado["projeto"] = caminho
+            if persistir:
+                self.salvar()
+
+    def definir_raizes_autorizadas(self, raizes, persistir=True):
+        limpas = list(dict.fromkeys(os.path.realpath(os.path.expanduser(r)) for r in raizes if isinstance(r, str)))
+        with self._lock:
+            self.estado["raizes_autorizadas"] = limpas[:20]
+            if persistir:
+                self.salvar()
+
+    def adicionar_raiz_temporaria_leitura(self, raiz):
+        raiz = os.path.realpath(os.path.expanduser(raiz))
+        with self._lock:
+            if raiz not in self.raizes_temporarias_leitura:
+                self.raizes_temporarias_leitura.append(raiz)
 
     def registrar_pedido(self, pedido):
         pedido = _limpar(pedido, 500)
@@ -125,6 +151,10 @@ class ContextoTuxAssist:
             return (
                 "\n\nESTADO OPERACIONAL ATUAL (fonte de verdade; atualize após ferramentas):\n"
                 f"- Diretório de trabalho: {s['cwd']}\n- Projeto: {s['projeto']}\n"
+                f"- CWD: {s['cwd']}\n- PROJECT_ROOT: {s['projeto']}\n"
+                f"- SESSION_HOME: {s['session_home']}\n"
+                f"- CWD: {s['cwd']}\n- PROJECT_ROOT: {s['projeto']}\n"
+                f"- ALLOWED_ROOTS: {', '.join(dict.fromkeys(s['raizes_autorizadas'] + self.raizes_temporarias_leitura)) or s['projeto']}\n"
                 f"- Arquivo ativo: {s['arquivo_ativo'] or 'nenhum identificado'}\n"
                 f"- Tarefa mais recente: {s['tarefa'] or 'nenhuma'}\n- Operações recentes: {operacoes}\n"
                 "Mantenha continuidade com este estado. Não diga que mudou de diretório sem usar a ferramenta ou confirmar a mudança. "
