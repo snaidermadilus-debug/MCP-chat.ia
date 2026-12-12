@@ -14,9 +14,14 @@ function isSensitiveFile(file: string): boolean {
   const parts = file.split(path.sep).map((part) => part.toLowerCase());
   const name = parts.at(-1) || '';
   const safeEnvFiles = new Set(['.env.example', '.env.sample', '.env.template']);
-  if (parts.some((part) => ['.ssh', '.gnupg', '.aws'].includes(part))) return true;
+  if (parts.some((part) => ['.ssh', '.gnupg', '.aws', '.git', '.tuxassist'].includes(part))) return true;
   if (name.startsWith('.env') && !safeEnvFiles.has(name)) return true;
-  if (['.netrc', '.npmrc', '.pypirc', '.git-credentials', 'auth.json', 'credentials.json', 'token.json', 'tokens.json', 'cookies.sqlite'].includes(name)) return true;
+  if ([
+    '.netrc', '.npmrc', '.pypirc', '.git-credentials', 'auth.json', 'chatgpt_auth.json',
+    'credentials.json', 'token.json', 'tokens.json', 'cookies.sqlite',
+    'cofre.py', 'tuxassist_config.json', 'tuxassist_context.json',
+    'tuxassist_web_config.json', 'tuxassist_chaves.enc',
+  ].includes(name)) return true;
   if (/^(secret|secrets|credential|credentials)\./.test(name) || /^id_(rsa|dsa|ecdsa|ed25519)$/.test(name)) return true;
   return ['.enc', '.pem', '.key', '.p12', '.pfx', '.jks', '.keystore'].includes(path.extname(name));
 }
@@ -24,8 +29,9 @@ function isSensitiveFile(file: string): boolean {
 function redactSecrets(text: string): string {
   return text
     .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, '[CHAVE PRIVADA REDIGIDA]')
-    .replace(/\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g, '[SEGREDO REDIGIDO]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|mfa\.[\w-]{80,})\b/g, '[SEGREDO REDIGIDO]')
     .replace(/((?:["']?)(?:[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization|database[_-]?url|connection[_-]?string|dsn)|[\w.-]+[_\-.](?:token|secret|senha|cookie|bearer)|token|secret|senha|cookie|bearer)["']?\s*[:=]\s*)(["'])(?:\\.|(?!(?:\2))[\s\S])*?\2/gim, (_match, prefix: string, quote: string) => `${prefix}${quote}[SEGREDO REDIGIDO]${quote}`)
+    .replace(/((?:["']?)(?:[\w.-]*(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|refresh[_-]?token|secret[_-]?key|authorization|database[_-]?url|connection[_-]?string|dsn)|[\w.-]+[_\-.](?:token|secret|senha|cookie|bearer)|token|secret|senha|cookie|bearer)["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?![$({["'])(?!(?:string|number|boolean|bigint|symbol|object|unknown|any|never|void|null|undefined|true|false)\b)(?!(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|getenv|deno\.env)\b)(?![A-Za-z_$][\w.$]*\s*[\(\[])([^\s,;#]{6,})/gim, '$1[SEGREDO REDIGIDO]')
     .replace(/(authorization\s*:\s*bearer\s+)[^\s,]+/gim, '$1[SEGREDO REDIGIDO]');
 }
 
@@ -40,6 +46,8 @@ const workspaceConfigFile = path.join(currentDir, 'tuxassist_web_config.json');
 const sessionHome = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
 let root = sessionHome;
 const maxMessageLength = 12_000;
+const maxHistoryChars = 120_000;
+const maxToolOutputChars = 200_000;
 const conversations = new Map<string, { contents: Content[]; updatedAt: number; model: string }>();
 const availableModels = [
   { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash · equilibrado' },
@@ -64,7 +72,17 @@ function modelForEffort(effort: Effort): string {
   return 'gemini-3.5-flash-lite';
 }
 app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb' }));
+// Evita DNS rebinding: o servidor é local e só aceita Host loopback.
+app.use((req: Request, res: Response, next) => {
+  const host = String(req.headers.host || '').toLowerCase();
+  if (!/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(host)) {
+    res.status(403).json({ error: 'Host não permitido.' });
+    return;
+  }
+  next();
+});
+// O histórico do cliente pode ser grande; o servidor limita o total aceito em maxHistoryChars.
+app.use(express.json({ limit: '2mb' }));
 
 const declarations: FunctionDeclaration[] = [
   { name: 'listar_arquivos', description: 'Lista arquivos e pastas dentro da raiz permitida.', parameters: { type: Type.OBJECT, properties: { pasta: { type: Type.STRING, description: 'Caminho relativo à raiz permitida.' } } } },
@@ -92,12 +110,19 @@ function extractWorkspaceNavigation(message: string): string | null {
 
 function historyAsContents(value: unknown): Content[] {
   if (!Array.isArray(value)) return [];
-  return value.slice(-30).flatMap((item): Content[] => {
-    if (!item || typeof item !== 'object') return [];
+  const result: Content[] = [];
+  let used = 0;
+  // Keep the most recent messages that fit in the context budget, in original order.
+  for (const item of value.slice(-30).reverse()) {
+    if (!item || typeof item !== 'object') continue;
     const entry = item as { role?: unknown; text?: unknown };
-    if ((entry.role !== 'user' && entry.role !== 'model') || typeof entry.text !== 'string') return [];
-    return [{ role: entry.role, parts: [{ text: entry.text.slice(0, maxMessageLength) }] }];
-  });
+    if ((entry.role !== 'user' && entry.role !== 'model') || typeof entry.text !== 'string') continue;
+    const text = redactSecrets(entry.text.slice(0, maxMessageLength));
+    if (used + text.length > maxHistoryChars) break;
+    result.unshift({ role: entry.role, parts: [{ text }] });
+    used += text.length;
+  }
+  return result;
 }
 
 function pruneConversations(now = Date.now()): void {
@@ -170,13 +195,17 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
         numero += 1;
         if (numero < linhaInicio) continue;
         if (linhas.length >= limiteLinhas) { temMais = true; leitor.close(); break; }
-        const segura = linha.length > 16000 ? `${linha.slice(0, 16000)} [linha longa truncada]` : linha;
+        const segura = linha.length > 4000 ? `${linha.slice(0, 4000)} [linha longa truncada]` : linha;
         linhas.push(`${String(numero).padStart(6)}: ${segura}`);
       }
       if (!linhas.length) return `O arquivo existe, mas não há conteúdo a partir da linha ${linhaInicio}.`;
       const linhaFim = linhaInicio + linhas.length - 1;
       const pagina = temMais ? `há mais conteúdo; próxima página começa na linha ${linhaFim + 1}` : 'fim do arquivo';
-      return `[LEITURA SEGURA: valores de credenciais foram ocultados intencionalmente; estrutura e restante do código foram preservados. Não solicite valores secretos.]\nArquivo: ${getString(args, 'arquivo')} · linhas ${linhaInicio}–${linhaFim} · ${pagina}\n${redactSecrets(linhas.join('\n'))}`;
+      const corpo = redactSecrets(linhas.join('\n'));
+      const limitado = corpo.length > maxToolOutputChars
+        ? `${corpo.slice(0, maxToolOutputChars)}\n[saída limitada a ${maxToolOutputChars} caracteres; use limite_linhas menor ou avance a página]`
+        : corpo;
+      return `[LEITURA SEGURA: valores de credenciais foram ocultados intencionalmente; estrutura e restante do código foram preservados. Não solicite valores secretos.]\nArquivo: ${getString(args, 'arquivo')} · linhas ${linhaInicio}–${linhaFim} · ${pagina}\n${limitado}`;
     }
 
     if (name === 'listar_arquivos') {
@@ -185,6 +214,7 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
       const directory = await fs.opendir(dir);
       for await (const entry of directory) {
         if (entry.name.startsWith('.') || ['node_modules', 'dist', 'build', '__pycache__', '.cache'].includes(entry.name)) continue;
+        if (isSensitiveFile(path.join(dir, entry.name))) continue;
         entries.push(`${entry.isDirectory() ? '[DIR]' : '[ARQ]'} ${entry.name}`);
         if (entries.length >= 200) break;
       }
@@ -203,8 +233,9 @@ async function executeTool(name: string, args: ToolArgs): Promise<string> {
         const directory = await fs.opendir(current.dir);
         for await (const entry of directory) {
           if (entry.name.startsWith('.') || ['node_modules', 'dist', 'build', '__pycache__', '.cache'].includes(entry.name)) continue;
-          visited += 1;
           const entryPath = path.join(current.dir, entry.name);
+          if (isSensitiveFile(entryPath)) continue;
+          visited += 1;
           const relative = path.relative(root, entryPath);
           if (entry.name.toLocaleLowerCase().includes(term)) results.push(`${entry.isDirectory() ? '[DIR]' : '[ARQ]'} ${relative}`);
           if (entry.isDirectory() && current.depth < 8) pending.push({ dir: entryPath, depth: current.depth + 1 });
@@ -395,8 +426,22 @@ async function carregarWorkspaceSalvo(): Promise<void> {
   }
 }
 
-void carregarWorkspaceSalvo().finally(() => {
+async function prepararRaiz(): Promise<void> {
+  try {
+    const real = await fs.realpath(sessionHome);
+    const stat = await fs.stat(real);
+    if (stat.isDirectory()) root = real;
+  } catch {
+    // Mantém sessionHome; safePath ainda impedirá acessos fora da raiz.
+  }
+}
+
+async function iniciar(): Promise<void> {
+  await prepararRaiz();
+  await carregarWorkspaceSalvo();
   app.listen(port, '127.0.0.1', () => {
     console.log(`TuxAssist API em http://127.0.0.1:${port} (raiz de arquivos: ${root})`);
   });
-});
+}
+
+void iniciar();

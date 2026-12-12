@@ -15,6 +15,31 @@ class CodexEngineError(RuntimeError):
     """Falha ao iniciar, autenticar ou consultar o Codex App Server."""
 
 
+def formatar_historico_para_input(historico, limite=10):
+    """Serializa os últimos turnos para dentro do input do turn/start do Codex.
+
+    O App Server mantém a thread, mas isso garante a continuidade mesmo se a
+    thread for recriada (troca de modelo, logout ou reinício do processo).
+    """
+    linhas = []
+    for mensagem in historico or []:
+        if not isinstance(mensagem, dict):
+            continue
+        papel = mensagem.get("role")
+        conteudo = mensagem.get("content")
+        if papel in ("user", "assistant") and conteudo:
+            rotulo = "Usuário" if papel == "user" else "Assistente"
+            linhas.append(f"{rotulo}: {str(conteudo)[:1200]}")
+    if not linhas:
+        return ""
+    return (
+        "[Histórico recente da conversa — use-o para interpretar mensagens curtas, "
+        "referências e erros de digitação; não peça ao usuário para repetir]\n"
+        + "\n".join(linhas[-max(1, limite):])
+        + "\n[/Fim do histórico]\n\n"
+    )
+
+
 class CodexAppServer:
     def __init__(self, executable=None):
         self.executable = executable or shutil.which("codex")
@@ -97,6 +122,8 @@ class CodexAppServer:
     def _wait_for_id(self, request_id, timeout=60):
         deadline = time.monotonic() + timeout
         while True:
+            if time.monotonic() >= deadline:
+                raise CodexEngineError("O Codex App Server demorou demais para responder.")
             message = self._get_message(max(0.05, deadline - time.monotonic()))
             if message.get("id") != request_id or "method" in message:
                 continue
@@ -111,19 +138,19 @@ class CodexAppServer:
         self._send({"method": method, "id": request_id, "params": params or {}})
         return self._wait_for_id(request_id, timeout)
 
-    def conectar(self, abrir_url=None, aguardar_codigo=None):
+    def conectar(self, abrir_url=None):
         """Inicia o servidor, completa login gerenciado se necessário e lista modelos."""
         with self._request_lock:
             self._start_process()
             info = self._request("account/read", {"refreshToken": True})
             conta = info.get("account") or {}
             if conta.get("type") != "chatgpt":
-                self._login_chatgpt(abrir_url, aguardar_codigo)
-                info = self._request("account/read", {"refreshToken": True})
-                conta = info.get("account") or {}
+                self._login_chatgpt(abrir_url)
+                conta = self._conta_apos_login()
             if conta.get("type") != "chatgpt":
                 raise CodexEngineError(
-                    "O Codex não confirmou o login da conta ChatGPT. Rode `codex login` no Termux e tente outra vez."
+                    "O Codex não confirmou o login da conta ChatGPT. Verifique se a conta "
+                    "tem acesso ao Codex, rode `codex login` no Termux e tente outra vez."
                 )
             self.account = conta
             catalogo = self._request("model/list", {"limit": 100, "includeHidden": False}, timeout=60)
@@ -144,8 +171,52 @@ class CodexAppServer:
                 raise CodexEngineError("O Codex não retornou modelos disponíveis para esta conta.")
             return self.account, self.models
 
-    def _login_chatgpt(self, abrir_url, aguardar_codigo):
-        result = self._request("account/login/start", {"type": "chatgptDeviceCode"})
+    def _conta_apos_login(self, tentativas=3):
+        """Relê a conta após o login; o servidor pode gravar a sessão com um pequeno atraso."""
+        conta = {}
+        for tentativa in range(tentativas):
+            info = self._request("account/read", {"refreshToken": True})
+            conta = info.get("account") or {}
+            if conta.get("type") == "chatgpt":
+                break
+            if tentativa + 1 < tentativas:
+                time.sleep(1)
+        return conta
+
+    def _abrir_url(self, abrir_url, url):
+        if abrir_url:
+            try:
+                if abrir_url(url):
+                    return
+            except Exception:
+                pass
+            print("Não consegui abrir o navegador automaticamente. Abra o endereço acima manualmente.")
+            return
+        try:
+            webbrowser.open(url)
+        except Exception:
+            print("Não consegui abrir o navegador automaticamente. Abra o endereço acima manualmente.")
+
+    def _login_chatgpt(self, abrir_url):
+        """Inicia o login da conta ChatGPT e espera a autorização feita no navegador."""
+        try:
+            result = self._request("account/login/start", {"type": "chatgptDeviceCode"})
+        except CodexEngineError as erro_codigo:
+            # Fallback para o login OAuth padrão do Codex pelo navegador.
+            try:
+                result = self._request("account/login/start", {"type": "chatgpt"})
+            except CodexEngineError:
+                raise erro_codigo
+            login_id = result.get("loginId")
+            auth_url = result.get("authUrl")
+            if not login_id or not auth_url:
+                raise CodexEngineError("O Codex não iniciou o login pelo navegador.")
+            print("\nEntre na sua conta ChatGPT para autorizar o Codex:")
+            print(f"  Endereço: {auth_url}\n")
+            self._abrir_url(abrir_url, auth_url)
+            self._aguardar_login(login_id)
+            return
+
         login_id = result.get("loginId")
         verification_url = result.get("verificationUrl")
         user_code = result.get("userCode")
@@ -153,28 +224,40 @@ class CodexAppServer:
             raise CodexEngineError("O Codex não iniciou o login por código de dispositivo.")
         print("\nEntre na sua conta ChatGPT para autorizar o Codex:")
         print(f"  Endereço: {verification_url}")
-        print(f"  Código:   {user_code}\n")
-        if abrir_url:
-            abrir_url(verification_url)
-        else:
-            try:
-                webbrowser.open(verification_url)
-            except Exception:
-                pass
-        if aguardar_codigo:
-            aguardar_codigo()
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            message = self._get_message(max(0.05, deadline - time.monotonic()))
-            if message.get("method") != "account/login/completed":
-                continue
-            params = message.get("params") or {}
-            if params.get("loginId") != login_id:
-                continue
-            if not params.get("success"):
-                raise CodexEngineError(params.get("error") or "O login ChatGPT não foi concluído.")
-            return
-        raise CodexEngineError("Tempo esgotado aguardando autorização do Codex.")
+        print(f"  Código:   {user_code}")
+        print("  Digite o código na página, aprove o acesso e volte; não precisa pressionar nada.\n")
+        self._abrir_url(abrir_url, verification_url)
+        self._aguardar_login(login_id)
+
+    def _aguardar_login(self, login_id, timeout=600):
+        """Espera a notificação account/login/completed do login iniciado."""
+        concluido = False
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                message = self._get_message(max(0.05, deadline - time.monotonic()))
+                if message.get("method") != "account/login/completed":
+                    continue
+                params = message.get("params") or {}
+                evento_id = params.get("loginId")
+                if evento_id is not None and evento_id != login_id:
+                    continue
+                if not params.get("success"):
+                    raise CodexEngineError(
+                        params.get("error") or "O login ChatGPT não foi concluído."
+                    )
+                concluido = True
+                return
+            raise CodexEngineError(
+                "Tempo esgotado aguardando a autorização do Codex. Tente novamente; "
+                "se o problema continuar, rode `codex login` no Termux."
+            )
+        finally:
+            if not concluido:
+                try:
+                    self._request("account/login/cancel", {"loginId": login_id}, timeout=10)
+                except CodexEngineError:
+                    pass
 
     def nova_conversa(self):
         self.thread_id = None
@@ -195,7 +278,7 @@ class CodexAppServer:
             raise CodexEngineError("O Codex não retornou um identificador de conversa.")
         self.thread_id = thread["id"]
 
-    async def responder(self, texto, modelo, esforco, cwd, instrucoes, ferramentas, executar_ferramenta, ao_pedaco=None):
+    async def responder(self, texto, modelo, esforco, cwd, instrucoes, ferramentas, executar_ferramenta, ao_pedaco=None, historico=None):
         with self._request_lock:
             self._start_process()
             if not self.account:
@@ -205,22 +288,24 @@ class CodexAppServer:
                 self._iniciar_thread(modelo, cwd, instrucoes, ferramentas)
             request_id = self._next_id
             self._next_id += 1
+            texto_entrada = formatar_historico_para_input(historico) + texto
             self._send({
                 "method": "turn/start",
                 "id": request_id,
                 "params": {
                     "threadId": self.thread_id,
-                    "input": [{"type": "text", "text": texto}],
+                    "input": [{"type": "text", "text": texto_entrada}],
                     "model": modelo,
                     "effort": esforco,
                     "cwd": cwd,
-                    "sandbox": "read-only",
                     "approvalPolicy": "never",
                 },
             })
             deadline = time.monotonic() + 120
             ack = False
             while not ack:
+                if time.monotonic() >= deadline:
+                    raise CodexEngineError("O Codex App Server demorou demais para confirmar o pedido.")
                 message = await asyncio.to_thread(self._get_message, max(0.05, deadline - time.monotonic()))
                 if message.get("id") == request_id and "method" not in message:
                     if message.get("error"):

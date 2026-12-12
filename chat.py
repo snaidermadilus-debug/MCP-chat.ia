@@ -150,7 +150,7 @@ TOOL_LABEL = {
 
 COMANDOS = {
     "/help": "mostra esta ajuda",
-    "/clear": "limpa a conversa e a memória (alias: /limpar)",
+    "/clear": "limpa a conversa ativa (mantém pasta e estado da tarefa; alias: /limpar)",
     "/mu": "troca de provedor/modelo (aliases: /model, /modelo)",
     "/esforco": "esforço automático ou manual [auto|baixo|medio|alto]",
     "/auto": "seleciona esforço e modelo automaticamente por pedido",
@@ -160,6 +160,7 @@ COMANDOS = {
     "/debug": "atalho para /saida depuracao",
     "/tools": "lista as ferramentas MCP conectadas",
     "/status": "mostra provedor, modelo, modo, tempo e uso estimado",
+    "/conversas": "mostra o histórico desta sessão [nº de mensagens] (ex: /conversas 10)",
     "/modo": "atalho legado: alterna entre permissão total e restrita",
     "/ultimo": "mostra a saída completa da última ferramenta",
     "/chaves": "gerencia chaves: /chaves · /chaves trocar [prov] · /chaves apagar [prov] (openai desconecta ChatGPT)",
@@ -199,6 +200,7 @@ class Sessao:
         self.ultimo_resultado = ""
         self.ferramentas = []
         self.modo_saida = "normal"
+        self.modo_diagnostico_turno = False
 
 
 _SEGREDOS = set()
@@ -394,10 +396,7 @@ def _conectar_codex():
         except OSError:
             return False
 
-    def aguardar_autorizacao():
-        input(f"{C_CINZA}Depois de confirmar o login no navegador, pressione ENTER aqui...{C_RESET}")
-
-    return codex_engine.ENGINE.conectar(abrir_url, aguardar_autorizacao)
+    return codex_engine.ENGINE.conectar(abrir_url)
 
 
 def _modelo_padrao(provedor):
@@ -557,8 +556,21 @@ def _extrair_tempo_espera_429(erro_str, response_headers=None):
     """Extrai o tempo recomendado de espera em segundos para erros de Rate Limit (HTTP 429)."""
     if response_headers:
         retry_header = response_headers.get("Retry-After") or response_headers.get("retry-after")
-        if retry_header and retry_header.isdigit():
-            return float(retry_header)
+        if retry_header:
+            retry_header = str(retry_header).strip()
+            if retry_header.isdigit():
+                return float(retry_header)
+            try:
+                from datetime import datetime, timezone
+                from email.utils import parsedate_to_datetime
+                data_retry = parsedate_to_datetime(retry_header)
+                if data_retry.tzinfo is None:
+                    data_retry = data_retry.replace(tzinfo=timezone.utc)
+                espera = (data_retry - datetime.now(timezone.utc)).total_seconds()
+                if espera > 0:
+                    return espera
+            except (TypeError, ValueError, OverflowError):
+                pass
 
     m = re.search(r"try again in (\d+(?:\.\d+)?)s", erro_str, re.IGNORECASE)
     if m:
@@ -790,7 +802,7 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "User-Agent": "TuxAssist/2.7.1"
+        "User-Agent": f"TuxAssist/{VERSAO}"
     }
 
     payload = {
@@ -908,6 +920,14 @@ def criar_sessao_prompt():
     os.makedirs(pasta_hist, mode=0o700, exist_ok=True)
     arquivo_hist = os.path.join(pasta_hist, "historico_prompt.txt")
 
+    # O histórico do prompt pode conter texto digitado pelo usuário; mantenha-o
+    # privado mesmo quando o umask do terminal for permissivo.
+    try:
+        os.close(os.open(arquivo_hist, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+        os.chmod(arquivo_hist, 0o600)
+    except OSError:
+        pass
+
     try:
         historico = FileHistory(arquivo_hist)
     except Exception:
@@ -973,9 +993,10 @@ async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo
     print(f"{C_CINZA}│{' ' * interno}│{C_RESET}")
     print(f"{C_CINZA}╰{'─' * interno}╯{C_RESET}")
 
-    status_linha = f"  {C_CINZA}Permissão: {permissao_str} · Raciocínio: {esforco_str} · {provedor.upper()} · /help{C_RESET}"
-    print(status_linha[:largura])
-    print("\033[2A\r", end="")
+    status_texto = f"  Permissão: {permissao_str} · Raciocínio: {esforco_str} · {provedor.upper()} · /help"
+    print(f"{C_CINZA}{status_texto[:largura]}{C_RESET}")
+    if sys.stdout.isatty():
+        print("\033[2A\r", end="")
     try:
         texto = input(f"{_rl(C_CINZA)}│{_rl(C_RESET)} {_rl(C_AZUL)}❯{_rl(C_RESET)} {_rl(C_AZUL)}")
     finally:
@@ -1089,6 +1110,85 @@ class SpinnerPensando:
         return time.time() - self.texto.t0
 
 
+# Memória de curto prazo: últimas mensagens user/assistant enviadas a cada turno.
+LIMITE_HISTORICO_MENSAGENS = 10
+
+# Correções comuns de português informal, gírias e erros de digitação.
+# A frase original NÃO é descartada: apenas acrescentamos uma dica para o modelo.
+CORRECOES_NLU = {
+    "itemdi": "entendi",
+    "intendi": "entendi",
+    "enti": "entendi",
+    "oq": "o que",
+    "oqe": "o que",
+    "q": "que",
+    "qm": "quem",
+    "cosige": "consegue",
+    "consige": "consegue",
+    "cmo": "como",
+    "qro": "quero",
+    "qr": "quer",
+    "vc": "você",
+    "voce": "você",
+    "vcs": "vocês",
+    "n": "não",
+    "nao": "não",
+    "blz": "beleza",
+    "obg": "obrigado",
+    "vlw": "valeu",
+    "msm": "mesmo",
+    "td": "tudo",
+    "tdo": "tudo",
+    "pq": "por que",
+    "pke": "porque",
+    "slv": "salve",
+    "dps": "depois",
+    "pfv": "por favor",
+    "è": "é",
+}
+
+
+def normalizar_texto_usuario(texto):
+    """Acrescenta uma dica NLU ao texto original, sem apagar o que o usuário digitou."""
+    original = str(texto or "")
+    if not original.strip():
+        return original
+    tokens = []
+    for token in re.findall(r"[A-Za-zÀ-ÿ]+", original):
+        chave = token.lower()
+        if chave in CORRECOES_NLU and CORRECOES_NLU[chave] != chave:
+            tokens.append(CORRECOES_NLU[chave])
+
+    # Frases curtas de "não entendi" pedem para reexplicar o último assunto.
+    if re.search(r"(?i)\b(?:n(?:ao|ão)?|nao)\s+(?:itemdi|intendi|entendi|enti|eentendi)\b", original):
+        tokens.append("reexplicar o último assunto da conversa de forma mais simples")
+
+    if not tokens:
+        return original
+    dicas = list(dict.fromkeys(tokens))
+    return original + "\n\n[Dica de linguagem (NLU): " + "; ".join(dicas) + ".]"
+
+
+def historico_recente(mensagens, limite=LIMITE_HISTORICO_MENSAGENS):
+    """Mantém o system prompt e só as últimas `limite` mensagens da conversa.
+
+    Evita iniciar o corte com um resultado de ferramenta órfão (a API recusa
+    mensagens 'tool' sem o assistant/tool_calls que as originou).
+    """
+    if not mensagens:
+        return []
+    sistema = [m for m in mensagens if isinstance(m, dict) and m.get("role") == "system"]
+    resto = [m for m in mensagens if not (isinstance(m, dict) and m.get("role") == "system")]
+    corte = resto[-max(1, limite):]
+    inicio = next((i for i, m in enumerate(corte)
+                   if isinstance(m, dict) and m.get("role") == "user"), None)
+    if inicio is not None:
+        corte = corte[inicio:]
+    elif corte and isinstance(corte[0], dict) and corte[0].get("role") == "tool":
+        corte = []
+    return sistema + corte
+
+
 INSTRUCOES = (
     "Você é o TuxAssist v2.8.0, um assistente de terminal com acesso às ferramentas do Termux no Android, "
     "respeitando as permissões e a pasta de trabalho selecionadas pelo usuário.\n"
@@ -1122,11 +1222,25 @@ INSTRUCOES = (
     "responda brevemente e aguarde o próximo pedido. Se o caminho não estiver claro, pergunte qual é.\n"
     "6. PERMISSÕES: Todas as ferramentas, inclusive Bash e ferramentas remotas, passam pela autorização local do cliente. "
     "Nunca afirme que uma ação foi executada se a ferramenta retornar que o usuário a negou.\n"
-    "7. CONTINUIDADE E PLANEJAMENTO: Use o estado operacional e o histórico da conversa para resolver referências como 'esse arquivo', 'ali' e 'continue'. "
+    "7. CONTINUIDADE E PLANEJAMENTO: Use o estado operacional e o histórico da conversa para resolver referências como 'esse arquivo', 'ali', 'continue' "
+    "e mensagens curtas ou com erros de digitação (veja a regra 9). "
     "Para pedidos com várias etapas, identifique os passos, execute ferramentas na ordem necessária e confira os resultados antes de declarar conclusão. "
     "Após falha, use a mensagem completa, identifique a causa e faça uma tentativa corrigida; não repita o mesmo comando sem mudança.\n"
-    "8. RACIOCÍNIO INTERNO OBJETIVO: Analise o problema internamente antes de agir. Não exiba rascunhos gigantes cosmo-internos. "
-    "   Apresente respostas finais estruturadas, diretas e limpas."
+    "8. RACIOCÍNIO INTERNO OBJETIVO: Analise o problema internamente antes de agir. Não exiba rascunhos internos gigantes. "
+    "   Apresente respostas finais estruturadas, diretas e limpas.\n"
+    "9. COMPREENSÃO DE LINGUAGEM NATURAL (NLU) E TOLERÂNCIA A ERROS:\n"
+    "   a) Entenda português informal, gírias, abreviações e erros de digitação. Exemplos: 'itemdi'/'intendi' = 'entendi', "
+    "'oq' = 'o que', 'cosige'/'consige' = 'consegue', 'vc' = 'você', 'n'/'nao' = 'não', 'cmo' = 'como', 'q' = 'que', "
+    "'blz' = 'beleza', 'obg' = 'obrigado', 'vlw' = 'valeu', 'msm' = 'mesmo', 'td' = 'tudo', 'pq' = 'por que', 'è' = 'é'. "
+    "Quando aparecer uma linha '[Dica de linguagem (NLU): ...]', use-a como ajuda para interpretar, mas continue respondendo ao usuário normalmente.\n"
+    "   b) Corrija mentalmente a grafia e interprete a INTENÇÃO pelo contexto. NUNCA responda com 'Desculpe, não entendi sua mensagem', "
+    "'Poderia reformular?', 'Não compreendi' ou qualquer frase evasiva parecida; essas respostas são proibidas.\n"
+    "   c) Mensagens curtas ou erradas como 'eu não itemdi', 'não entendi', 'n itemdi', 'fala de novo' significam: explique novamente "
+    "o último assunto da conversa. Consulte as mensagens anteriores (o histórico é enviado junto com a pergunta) e reexplique de forma "
+    "mais simples e direta, usando um exemplo curto quando ajudar. Não peça para o usuário repetir o que já escreveu.\n"
+    "   d) Se, mesmo depois de usar o histórico, a intenção continuar ambígua, faça UMA pergunta objetiva com opções concretas "
+    "extraídas do próprio contexto (por exemplo: 'Você quer que eu reexplique X ou que eu execute Y?'). "
+    "Nunca diga apenas que não entendeu."
 )
 
 
@@ -1308,9 +1422,8 @@ def classificar_comando_shell(comando, cwd=None):
                 and not os.path.lexists(operandos[-1] if os.path.isabs(operandos[-1]) else os.path.join(cwd or os.getcwd(), operandos[-1]))):
             return "rotina"
     if executavel == "sed" and any(arg == "-i" or arg.startswith("-i") for arg in args[1:]):
-        arquivo = args[-1]
-        if _caminho_no_workspace(arquivo, cwd):
-            return "rotina"
+        # sed -i sobrescreve o arquivo existente; não deve ser rotina silenciosa.
+        return "importante"
     if executavel == "tee":
         destinos = [arg for arg in args[1:] if not arg.startswith("-")]
         if destinos and all(_caminho_no_workspace(c, cwd) for c in destinos):
@@ -1538,6 +1651,52 @@ def mostrar_ajuda():
                   f"[{VERDE_OK}]✔ sucesso[/] [{CINZA}]·[/] [{VERMELHO}]✖ erro[/]\n")
 
 
+def formatar_conversas(conversa, limite=None, limite_chars=600):
+    """Formata o transcript da sessão para exibição no terminal."""
+    mensagens = list(conversa or [])
+    if limite is not None:
+        mensagens = mensagens[-max(1, limite):]
+    linhas = []
+    for mensagem in mensagens:
+        papel = mensagem.get("role") if isinstance(mensagem, dict) else "assistant"
+        conteudo = str(mensagem.get("content") or "") if isinstance(mensagem, dict) else str(mensagem)
+        turno = mensagem.get("turno") if isinstance(mensagem, dict) else None
+        usuario = papel == "user"
+        rotulo = "você" if usuario else "IA "
+        cor = AZUL if usuario else LARANJA
+        if len(conteudo) > limite_chars:
+            conteudo = conteudo[:limite_chars].rstrip() + f" … (+{len(conteudo) - limite_chars} caracteres)"
+        partes = conteudo.splitlines() or [""]
+        for indice, parte in enumerate(partes):
+            marcador = f"[{cor}]{rotulo}[/]" if indice == 0 else "    "
+            sufixo = f" [{CINZA}]turno {turno}[/]" if indice == 0 and turno else ""
+            linhas.append(marcador + sufixo + " [" + CINZA + "]│[/] " + escape(parte))
+    return linhas
+
+
+def mostrar_conversas(conversa, argumento=""):
+    """Exibe o histórico de user/assistant da sessão, independente do provedor."""
+    if not conversa:
+        msg_sistema("Nenhuma conversa nesta sessão ainda.")
+        console.print()
+        return
+    argumento = (argumento or "").strip()
+    limite = None
+    if argumento:
+        if not argumento.isdigit() or int(argumento) <= 0:
+            msg_erro("Uso: /conversas [número de mensagens] — ex: /conversas 10")
+            console.print()
+            return
+        limite = int(argumento)
+    linhas = formatar_conversas(conversa, limite=limite)
+    titulo = f"Histórico da conversa · {len(conversa)} mensagens"
+    if limite is not None:
+        titulo += f" · últimas {min(limite, len(conversa))}"
+    console.print(Panel("\n".join(linhas), title=titulo, title_align="left",
+                        border_style=CINZA, box=box.ROUNDED, padding=(0, 1)))
+    console.print(f"[{CINZA}]Dica: /conversas 10 mostra só as últimas 10 mensagens; /limpar zera o histórico.[/]\n")
+
+
 def mostrar_status(sessao, provedor, modelo):
     dur = int(time.time() - sessao.inicio)
     m, s = divmod(dur, 60)
@@ -1595,14 +1754,23 @@ def mostrar_chaves(config, provedor_atual):
     console.print(f"[{CINZA}]  /chaves trocar [prov] · /chaves apagar [prov] (openai desconecta ChatGPT)[/]\n")
 
 
-def podar_historico_se_necessario(historico, limite_turnos=24):
-    """Poda o histórico antigo mantendo as mensagens principais para evitar estourar o TPM/rate limits."""
-    if len(historico) > limite_turnos:
-        # Preserva o system prompt (se houver) e os últimos turnos
-        primeira = historico[0] if isinstance(historico[0], dict) and historico[0].get("role") == "system" else None
-        corte = historico[-(limite_turnos - 1):]
-        return [primeira] + corte if primeira else corte
-    return historico
+def podar_historico_se_necessario(historico, limite_turnos=LIMITE_HISTORICO_MENSAGENS):
+    """Mantém o system prompt e as últimas mensagens para controlar TPM/rate limits."""
+    return historico_recente(historico, limite_turnos)
+
+
+def podar_historico_gemini(historico, limite_turnos=12):
+    """Mantém os últimos turnos completos do Gemini, começando por uma mensagem de texto do usuário."""
+    if len(historico) <= 80:
+        return historico
+    inicios = [
+        indice for indice, conteudo in enumerate(historico)
+        if getattr(conteudo, "role", None) == "user"
+        and any(getattr(parte, "text", None) for parte in (getattr(conteudo, "parts", None) or []))
+    ]
+    if len(inicios) <= limite_turnos:
+        return historico
+    return historico[inicios[-limite_turnos]:]
 
 
 def validar_diretorio_trabalho(pasta):
@@ -1710,7 +1878,18 @@ def classificar_intencao_diretorio(texto):
     normalizado = _normalizar_intencao_diretorio(texto)
     if re.fullmatch(r"(?:(?:agora|por favor) )?(?:sair|sai|exit|quit|/exit|/quit|/sair|sair do tuxassist|sai do tuxassist|encerrar|encerra|encerre)(?: o programa| o tuxassist| o agente)?|(?:(?:agora|por favor) )?(?:fechar|fecha|feche)(?: o programa| o agente| o tuxassist)?", normalizado):
         return "encerrar"
-    if re.search(r"\b(?:uma pasta|um diretorio|um nivel|para a pasta pai|para o diretorio pai|pasta pai|diretorio pai|cd \.\.)\b", normalizado):
+    # Só reconhece pedidos explícitos de subida de nível. Frases como
+    # "criar uma pasta" ou "analise uma pasta" não devem mudar o diretório.
+    if (
+        normalizado == "cd .."
+        or re.search(r"\b(?:para|pra|a|ao)\s+(?:a\s+|o\s+)?(?:pasta|diretorio)\s+(?:pai|mae)\b", normalizado)
+        or re.fullmatch(
+            r"(?:(?:agora|por favor)\s+)?(?:voltar|volte|subir|suba|ir|vai|va)\s+"
+            r"(?:uma|um)\s+(?:pasta|diretorio|nivel)(?:\s+acima)?",
+            normalizado,
+        )
+        or normalizado in {"pasta pai", "diretorio pai", "pasta mae", "diretorio mae"}
+    ):
         return "pai"
     if normalizado in {
         "voltar para session home",
@@ -1847,11 +2026,14 @@ async def main():
 
             historico_gemini = []
             mensagens_openai = [{"role": "system", "content": INSTRUCOES}]
+            # Transcript legível da sessão (user/assistant), válido para qualquer provedor.
+            conversa_sessao = []
 
             def resetar_conversa():
                 nonlocal historico_gemini, mensagens_openai
                 historico_gemini = []
                 mensagens_openai = [{"role": "system", "content": INSTRUCOES}]
+                conversa_sessao.clear()
                 codex_engine.ENGINE.nova_conversa()
                 sessao.turnos = 0
                 sessao.tokens = 0
@@ -2097,6 +2279,11 @@ async def main():
                     mostrar_status(sessao, provedor, modelo)
                     continue
 
+                if cmd == "/conversas" or cmd.startswith("/conversas "):
+                    partes_conv = texto_cmd.split(maxsplit=1)
+                    mostrar_conversas(conversa_sessao, partes_conv[1] if len(partes_conv) > 1 else "")
+                    continue
+
                 if cmd == "/debug":
                     sessao.modo_saida = "normal" if sessao.modo_saida == "depuracao" else "depuracao"
                     msg_sucesso(f"Modo de saída: {sessao.modo_saida.upper()}")
@@ -2262,7 +2449,11 @@ async def main():
                         continue
 
                 contexto.registrar_pedido(user_input)
+                conversa_sessao.append({
+                    "role": "user", "content": user_input, "turno": sessao.turnos + 1,
+                })
 
+                historico_gemini = podar_historico_gemini(historico_gemini)
                 n_gemini = len(historico_gemini)
                 n_openai = len(mensagens_openai)
                 sessao.turnos += 1
@@ -2270,6 +2461,11 @@ async def main():
                 arquivo_ativo = bool(contexto.estado.get("arquivo_ativo"))
                 sessao.modo_diagnostico_turno = pedido_de_diagnostico_visual(user_input, arquivo_ativo)
                 duracao = 0.0
+                # Texto enviado ao modelo: mantém o original e acrescenta dicas NLU
+                # quando há erros de digitação/abreviações.
+                mensagem_usuario = normalizar_texto_usuario(user_input)
+                # Histórico do turno anterior (antes de acrescentar a pergunta atual).
+                historico_turno = list(mensagens_openai)
                 modo_auto = sessao.esforco_raciocinio == "auto"
                 if modo_auto:
                     nivel_auto, modelo_turno, esforco_efetivo = perfil_auto(provedor, user_input)
@@ -2307,13 +2503,15 @@ async def main():
                                 })
                             else:
                                 config_turno = config_gemini
+                            n_gemini = len(historico_gemini)
                             historico_gemini.append(
-                                types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
+                                types.Content(role="user", parts=[types.Part.from_text(text=mensagem_usuario)])
                             )
                             config_turno = config_turno.model_copy(deep=True, update={
                                 "system_instruction": INSTRUCOES + contexto.prompt()
                             })
 
+                            rodadas_ferramentas = 0
                             while True:
                                 status.definir()
                                 status.iniciar()
@@ -2390,10 +2588,23 @@ async def main():
                                 sessao.tokens += len(texto_acumulado) // 4
 
                                 if not fcs:
+                                    texto_resp = texto_acumulado
                                     if texto_acumulado:
                                         historico_gemini.append(
                                             types.Content(role="model", parts=[types.Part.from_text(text=texto_acumulado)])
                                         )
+                                    break
+
+                                rodadas_ferramentas += 1
+                                if rodadas_ferramentas > 12:
+                                    texto_resp = (
+                                        "A conversa excedeu o limite de 12 rodadas de ferramentas. "
+                                        "Tente dividir o pedido em partes menores."
+                                    )
+                                    console.print(f"[{AMBAR}]⚠ {texto_resp}[/]")
+                                    historico_gemini.append(
+                                        types.Content(role="model", parts=[types.Part.from_text(text=texto_resp)])
+                                    )
                                     break
 
                                 partes_modelo = []
@@ -2433,9 +2644,11 @@ async def main():
                         else:
                             # OpenAI / Groq
                             mensagens_openai[0]["content"] = INSTRUCOES + contexto.prompt()
-                            mensagens_openai.append({"role": "user", "content": user_input})
                             mensagens_openai = podar_historico_se_necessario(mensagens_openai)
+                            n_openai = len(mensagens_openai)
+                            mensagens_openai.append({"role": "user", "content": mensagem_usuario})
 
+                            rodadas_ferramentas = 0
                             while True:
                                 status.definir()
                                 status.iniciar()
@@ -2479,13 +2692,14 @@ async def main():
                                         + "as ferramentas TuxAssist aplicam o nível de permissão escolhido pelo usuário."
                                     )
                                     texto_resp, tcs = await codex_engine.ENGINE.responder(
-                                        user_input,
+                                        mensagem_usuario,
                                         modelo_turno,
                                         esforco_efetivo,
                                         os.getcwd(),
                                         instrucoes_codex,
                                         codex_tools,
                                         executar_tool_codex,
+                                        historico=historico_turno,
                                         ao_pedaco=ao_pedaco_callback,
                                     )
                                 elif provedor == "openai" and modo_auto:
@@ -2513,6 +2727,16 @@ async def main():
                                         mensagens_openai.append({"role": "assistant", "content": texto_resp})
                                     break
 
+                                rodadas_ferramentas += 1
+                                if rodadas_ferramentas > 12:
+                                    texto_resp = (
+                                        "A conversa excedeu o limite de 12 rodadas de ferramentas. "
+                                        "Tente dividir o pedido em partes menores."
+                                    )
+                                    console.print(f"[{AMBAR}]⚠ {texto_resp}[/]")
+                                    mensagens_openai.append({"role": "assistant", "content": texto_resp})
+                                    break
+
                                 mensagens_openai.append({
                                     "role": "assistant",
                                     "content": texto_resp or None,
@@ -2534,6 +2758,10 @@ async def main():
 
                         if getattr(sessao, "modo_diagnostico_turno", False):
                             mostrar_resposta_diagnostica(texto_resp)
+                        if texto_resp:
+                            conversa_sessao.append({
+                                "role": "assistant", "content": texto_resp, "turno": sessao.turnos,
+                            })
 
                         duracao = status.tempo
 

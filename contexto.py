@@ -28,7 +28,8 @@ class ContextoTuxAssist:
         self.estado = {
             "cwd": os.path.realpath(cwd), "projeto": os.path.realpath(cwd),
             "session_home": os.path.realpath(session_home or cwd),
-            "arquivo_ativo": "", "tarefa": "", "pendencias": [], "operacoes": [],
+            "arquivo_ativo": "", "tarefa": "", "tarefa_anterior": "",
+            "pendencias": [], "operacoes": [],
             "pastas_listadas": [], "raizes_autorizadas": [],
         }
         self.carregar()
@@ -38,7 +39,7 @@ class ContextoTuxAssist:
         try:
             with open(self.caminho, encoding="utf-8") as f:
                 salvo = json.load(f)
-            for campo in ("cwd", "projeto", "arquivo_ativo", "tarefa"):
+            for campo in ("cwd", "projeto", "arquivo_ativo", "tarefa", "tarefa_anterior"):
                 if isinstance(salvo.get(campo), str):
                     self.estado[campo] = _limpar(salvo[campo], 1000)
             self.estado["pendencias"] = [_limpar(x, 300) for x in salvo.get("pendencias", []) if isinstance(x, str)][:10]
@@ -109,6 +110,9 @@ class ContextoTuxAssist:
                 or re.search(r"(?i)\b(?:senha|password|token|secret|api.?key|credential|cookie|chave privada)\b", pedido)):
             return
         with self._lock:
+            anterior = self.estado.get("tarefa", "")
+            if anterior and anterior != pedido:
+                self.estado["tarefa_anterior"] = anterior
             self.estado["tarefa"] = pedido
             self.salvar()
 
@@ -151,12 +155,12 @@ class ContextoTuxAssist:
             return (
                 "\n\nESTADO OPERACIONAL ATUAL (fonte de verdade; atualize após ferramentas):\n"
                 f"- Diretório de trabalho: {s['cwd']}\n- Projeto: {s['projeto']}\n"
-                f"- CWD: {s['cwd']}\n- PROJECT_ROOT: {s['projeto']}\n"
                 f"- SESSION_HOME: {s['session_home']}\n"
-                f"- CWD: {s['cwd']}\n- PROJECT_ROOT: {s['projeto']}\n"
                 f"- ALLOWED_ROOTS: {', '.join(dict.fromkeys(s['raizes_autorizadas'] + self.raizes_temporarias_leitura)) or s['projeto']}\n"
                 f"- Arquivo ativo: {s['arquivo_ativo'] or 'nenhum identificado'}\n"
-                f"- Tarefa mais recente: {s['tarefa'] or 'nenhuma'}\n- Operações recentes: {operacoes}\n"
+                f"- Tarefa mais recente: {s['tarefa'] or 'nenhuma'}\n"
+                f"- Tarefa anterior: {s.get('tarefa_anterior') or 'nenhuma'}\n- Operações recentes: {operacoes}\n"
                 "Mantenha continuidade com este estado. Não diga que mudou de diretório sem usar a ferramenta ou confirmar a mudança. "
-                "Use caminhos relativos ao diretório atual quando o usuário disser aqui/essa pasta. Após uma falha, leia o erro e diagnostique antes de tentar outra vez."
+                "Use caminhos relativos ao diretório atual quando o usuário disser aqui/essa pasta. Após uma falha, leia o erro e diagnostique antes de tentar outra vez. "
+                "Mensagens curtas ou com erros de digitação devem ser interpretadas com a tarefa anterior e o histórico da conversa, sem pedir para o usuário repetir."
             )

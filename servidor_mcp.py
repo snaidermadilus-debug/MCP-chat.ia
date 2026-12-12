@@ -131,11 +131,16 @@ def _arquivo_com_credenciais(caminho: str) -> bool:
     partes = [parte.lower() for parte in os.path.normpath(caminho).split(os.sep)]
     nome = partes[-1]
     excecoes = {".env.example", ".env.sample", ".env.template"}
-    if any(parte in {".ssh", ".gnupg", ".aws"} for parte in partes):
+    if any(parte in {".ssh", ".gnupg", ".aws", ".git", ".tuxassist"} for parte in partes):
         return True
     if nome.startswith(".env") and nome not in excecoes:
         return True
-    if nome in {".netrc", ".npmrc", ".pypirc", ".git-credentials", "auth.json", "credentials.json", "token.json", "tokens.json", "cookies.sqlite"}:
+    if nome in {
+        ".netrc", ".npmrc", ".pypirc", ".git-credentials", "auth.json", "chatgpt_auth.json",
+        "credentials.json", "token.json", "tokens.json", "cookies.sqlite",
+        "cofre.py", "tuxassist_config.json", "tuxassist_context.json",
+        "tuxassist_web_config.json", "tuxassist_chaves.enc",
+    }:
         return True
     if nome.startswith(("secret.", "secrets.", "credential.", "credentials.")):
         return True
@@ -160,6 +165,8 @@ def definir_diretorio(pasta: str, adicionar_raiz: bool = False, definir_projeto:
             return f"Erro: sem permissão para acessar '{caminho}'."
         if adicionar_raiz and caminho == TERMUX_HOME:
             return "Erro: TERMUX_HOME é permitido somente para navegação; não pode ser adicionado a ALLOWED_ROOTS."
+        if adicionar_raiz and os.path.abspath(caminho) == os.path.abspath(os.sep):
+            return "Erro: a raiz do sistema não pode ser autorizada como pasta de trabalho."
         if somente_leitura and not adicionar_raiz:
             return "Erro: autorização somente leitura exige adicionar_raiz=True."
         dentro_raiz_autorizada = any(_esta_dentro(caminho, raiz) for raiz in ALLOWED_ROOTS)
@@ -350,8 +357,8 @@ def ler_arquivo(arquivo: str, linha_inicio: int = 1, limite_linhas: int = 200) -
                     tem_mais = True
                     break
                 conteudo_linha = linha.rstrip("\r\n")
-                if len(conteudo_linha) > 16000:
-                    conteudo_linha = conteudo_linha[:16000] + " [linha longa truncada; trecho restante não foi incluído]"
+                if len(conteudo_linha) > 4000:
+                    conteudo_linha = conteudo_linha[:4000] + " [linha longa truncada; trecho restante não foi incluído]"
                 linhas.append(f"{numero:>6}: {conteudo_linha}")
 
         if not linhas:
@@ -366,6 +373,8 @@ def ler_arquivo(arquivo: str, linha_inicio: int = 1, limite_linhas: int = 200) -
             "a estrutura e o restante do código foram preservados. Não solicite os valores secretos.]\n"
         )
         conteudo = redigir_conteudo("\n".join(linhas))
+        if len(conteudo) > 200_000:
+            conteudo = conteudo[:200_000] + "\n... [saída limitada a 200.000 caracteres; use limite_linhas menor ou avance a página]"
         return f"{aviso}Arquivo: {arquivo} · linhas {linha_inicio}–{linha_fim} · {estado_pagina}\n{conteudo}"
 
     except PermissionError as erro:
@@ -470,6 +479,8 @@ def executar_comando(comando: str) -> str:
             cwd=cwd,
         )
         saida = (resultado.stdout or "") + (resultado.stderr or "")
+        if len(saida) > 200_000:
+            saida = saida[:200_000] + "\n... [saída truncada em 200.000 caracteres]"
         ret_code = resultado.returncode
         prefixo = f"[Código de retorno: {ret_code}]\n" if ret_code != 0 else ""
         res_limpo = (prefixo + saida).strip()

@@ -179,8 +179,9 @@ Explicação: O teste informado passou.
     terminal = Console(file=saida, force_terminal=True, color_system="truecolor", width=100)
     assert diagnostico_visual.renderizar_resposta(terminal, resposta)
     rendered = saida.getvalue()
+    rendered_texto = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", rendered)
     for texto in ("ERRO CONFIRMADO", "PONTO DE ATENÇÃO", "INFORMAÇÃO TÉCNICA", "VERIFICADO", "src/app.py", "Linha: 25", "return resultado"):
-        assert texto in rendered
+        assert texto in rendered_texto
     assert "\x1b[" in rendered  # Rich emite cor ANSI no terminal.
     assert not re.search(r"\x1b\[\d+;\d+H", rendered)  # Sem reposicionamento do cursor de entrada.
     assert "\x1b[?25" not in rendered and "\x1b[H" not in rendered
@@ -986,6 +987,60 @@ def testar_rate_limit_parser():
     print("  ✔ Teste 11 (Simulação de HTTP 429 & Backoff): PASSOU")
 
 
+def testar_login_codex():
+    print("🧪 Testando login ChatGPT do Codex App Server...")
+    engine = codex_engine.CodexAppServer(executable="codex")
+    pedidos = []
+    urls = []
+
+    def requisicao(method, params=None, timeout=60):
+        pedidos.append((method, params))
+        return {
+            "type": "chatgptDeviceCode",
+            "loginId": "login-1",
+            "verificationUrl": "https://chatgpt.com/device",
+            "userCode": "ABCD-1234",
+        }
+
+    mensagens = iter([
+        {"method": "account/login/completed",
+         "params": {"loginId": None, "success": True, "error": None}},
+    ])
+    engine._request = requisicao
+    engine._get_message = lambda timeout: next(mensagens)
+    engine._login_chatgpt(lambda url: urls.append(url) or True)
+    assert pedidos[0] == ("account/login/start", {"type": "chatgptDeviceCode"})
+    assert urls == ["https://chatgpt.com/device"]
+    assert not any(method == "account/login/cancel" for method, _ in pedidos)
+
+    engine = codex_engine.CodexAppServer(executable="codex")
+    pedidos = []
+
+    def requisicao_falha(method, params=None, timeout=60):
+        pedidos.append((method, params))
+        if method == "account/login/start":
+            return {
+                "type": "chatgptDeviceCode",
+                "loginId": "login-2",
+                "verificationUrl": "https://chatgpt.com/device",
+                "userCode": "WXYZ",
+            }
+        return {}
+
+    engine._request = requisicao_falha
+    engine._get_message = lambda timeout: {
+        "method": "account/login/completed",
+        "params": {"loginId": "login-2", "success": False, "error": "conta sem acesso ao Codex"},
+    }
+    try:
+        engine._login_chatgpt(lambda url: True)
+        raise AssertionError("Login recusado deveria levantar CodexEngineError")
+    except codex_engine.CodexEngineError as erro:
+        assert "conta sem acesso ao Codex" in str(erro)
+    assert ("account/login/cancel", {"loginId": "login-2"}) in pedidos
+    print("  ✔ Login por código de dispositivo, falha explícita e cancelamento: PASSOU")
+
+
 def testar_codex_tool_bridge():
     print("🧪 Testando chamadas de ferramentas pelo Codex App Server...")
     engine = codex_engine.CodexAppServer(executable="codex")
@@ -1011,6 +1066,117 @@ def testar_codex_tool_bridge():
     print("  ✔ Resultado da ferramenta retorna ao Codex pelo executor MCP do TuxAssist: PASSOU")
 
 
+def testar_memoria_conversa_e_nlu():
+    print("🧪 Testando memória de conversa, NLU e tolerância a erros...")
+    for trecho in ("itemdi", "oq", "cosige", "NUNCA responda", "reexplique", "Dica de linguagem"):
+        assert trecho.lower() in chat.INSTRUCOES.lower(), f"Falta regra NLU no prompt: {trecho}"
+
+    assert chat.normalizar_texto_usuario("Pergunta normal") == "Pergunta normal"
+    dica = chat.normalizar_texto_usuario("eu não itemdi")
+    assert "eu não itemdi" in dica, "O texto original do usuário deve ser preservado"
+    assert "entendi" in dica.lower() and "reexplicar o último assunto" in dica.lower()
+
+    mensagens = [{"role": "system", "content": "sys"}] + [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+        for i in range(14)
+    ]
+    corte = chat.historico_recente(mensagens)
+    assert corte[0] == {"role": "system", "content": "sys"}
+    assert [m["content"] for m in corte[1:]] == [f"m{i}" for i in range(4, 14)]
+    com_ferramenta = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "pergunta"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "resposta"},
+    ]
+    assert chat.historico_recente(com_ferramenta, 1) == [{"role": "system", "content": "sys"}]
+
+    historico = [
+        {"role": "user", "content": "o que é api"},
+        {"role": "assistant", "content": "API é uma interface de programação."},
+    ]
+    texto_hist = codex_engine.formatar_historico_para_input(historico)
+    assert "Usuário: o que é api" in texto_hist and "Assistente: API é" in texto_hist
+
+    engine = codex_engine.CodexAppServer(executable="codex")
+    enviados = []
+    engine._send = enviados.append
+    engine._start_process = lambda: None
+    engine.account = {"type": "chatgpt"}
+    engine.thread_id = "thread-teste"
+    respostas = iter([
+        {"id": engine._next_id},
+        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}},
+    ])
+    engine._get_message = lambda timeout: next(respostas)
+
+    async def executar(nome, argumentos):
+        return ""
+
+    asyncio.run(engine.responder(
+        "eu não itemdi", "modelo-teste", "low", os.getcwd(), "sys", [], executar,
+        historico=historico,
+    ))
+    entrada = enviados[0]["params"]["input"][0]["text"]
+    assert "[Histórico recente" in entrada
+    assert "o que é api" in entrada and "eu não itemdi" in entrada
+
+    caminho_ctx = os.path.join(chat.BASE_DIR, "tuxassist_context.json")
+    with open(caminho_ctx, encoding="utf-8") as arquivo:
+        salvo_original = json.load(arquivo)
+    ctx = contexto.ContextoTuxAssist(caminho_ctx, chat.BASE_DIR)
+    assert ctx.estado["tarefa"] == salvo_original.get("tarefa")
+    assert "Tarefa anterior" in ctx.prompt()
+
+    with tempfile.TemporaryDirectory() as temporario:
+        arquivo_estado = os.path.join(temporario, "contexto.json")
+        ctx2 = contexto.ContextoTuxAssist(arquivo_estado, temporario)
+        ctx2.registrar_pedido("o que é api")
+        ctx2.registrar_pedido("eu não itemdi")
+        assert "o que é api" in ctx2.prompt() and "eu não itemdi" in ctx2.prompt()
+        with open(arquivo_estado, encoding="utf-8") as arquivo:
+            estado = json.load(arquivo)
+        assert estado["tarefa"] == "eu não itemdi"
+        assert estado["tarefa_anterior"] == "o que é api"
+
+    print("  ✔ Histórico recente, NLU, Codex e compatibilidade do contexto: PASSOU")
+
+
+def testar_comando_conversas():
+    print("🧪 Testando o histórico visível em /conversas...")
+    assert "/conversas" in chat.COMANDOS
+    conversa = [
+        {"role": "user", "content": "o que é api", "turno": 1},
+        {"role": "assistant", "content": "API é uma interface de programação.", "turno": 1},
+        {"role": "user", "content": "eu não itemdi", "turno": 2},
+    ]
+    linhas = chat.formatar_conversas(conversa)
+    assert len(linhas) == 3
+    assert "o que é api" in linhas[0] and "você" in linhas[0]
+    assert "interface de programação" in linhas[1] and "IA" in linhas[1]
+    assert "eu não itemdi" in linhas[2] and "turno 2" in linhas[2]
+    assert len(chat.formatar_conversas(conversa, limite=1)) == 1
+    longa = [{"role": "assistant", "content": "x" * 1200}]
+    assert "+600 caracteres" in chat.formatar_conversas(longa)[0]
+
+    saidas = []
+    original = chat.console.print
+    try:
+        chat.console.print = lambda *args, **kwargs: saidas.append((args, kwargs))
+        chat.mostrar_conversas([])
+        chat.mostrar_conversas(conversa, "abc")
+        chat.mostrar_conversas(conversa, "2")
+    finally:
+        chat.console.print = original
+    assert any("Nenhuma conversa" in str(s) for s in saidas)
+    assert any("Uso: /conversas" in str(s) for s in saidas)
+    painel = next((a[0] for a, _ in saidas if a and isinstance(a[0], chat.Panel)), None)
+    assert painel is not None
+    assert "Histórico da conversa" in str(painel.title) and "últimas 2" in str(painel.title)
+
+    print("  ✔ /conversas exibe o transcript da sessão e aceita limite: PASSOU")
+
+
 if __name__ == "__main__":
     print("==========================================")
     print(" RUNNING TUXASSIST V2.8.0 SUITE DE TESTES ")
@@ -1024,6 +1190,8 @@ if __name__ == "__main__":
     testar_comandos_ls_diretos()
     testar_auto_modelo_e_esforco()
     testar_conversao_responses_api()
+    testar_memoria_conversa_e_nlu()
+    testar_comando_conversas()
     testar_intencao_entrar_pasta()
     testar_navegacao_session_home_e_pwd()
     testar_continuidade_diretorio_memoria_e_recuperacao()
@@ -1031,6 +1199,7 @@ if __name__ == "__main__":
     testar_cwd_raiz_projeto_e_raizes_autorizadas()
     testar_menu_permissao_com_setas()
     testar_login_chatgpt_local()
+    testar_login_codex()
     testar_codex_tool_bridge()
     testar_rate_limit_parser()
     print("\n✅ TODOS OS TESTES PASSARAM COM SUCESSO!")
