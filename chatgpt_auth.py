@@ -46,16 +46,26 @@ def gerar_pkce():
     return verifier, challenge
 
 
+def _json_dict(bruto, contexto):
+    try:
+        dados = json.loads(bruto) if bruto.strip() else {}
+    except ValueError as exc:
+        raise ChatGPTAuthError(f"{contexto}: resposta JSON inválida.") from exc
+    if not isinstance(dados, dict):
+        raise ChatGPTAuthError(f"{contexto}: resposta JSON inesperada.")
+    return dados
+
+
 def _get_json(url, headers=None):
     request = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             bruto = response.read().decode("utf-8")
-            return json.loads(bruto) if bruto.strip() else {}
+            return _json_dict(bruto, "OpenAI")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise ChatGPTAuthError(f"OpenAI retornou HTTP {exc.code}: {detail[:400]}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError) as exc:
         raise ChatGPTAuthError(f"Falha de conexão com OpenAI: {exc}") from exc
 
 
@@ -67,11 +77,11 @@ def _post_form(url, values):
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             bruto = response.read().decode("utf-8")
-            return json.loads(bruto) if bruto.strip() else {}
+            return _json_dict(bruto, "OpenAI")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise ChatGPTAuthError(f"OpenAI recusou a autenticação (HTTP {exc.code}): {detail[:400]}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError) as exc:
         raise ChatGPTAuthError(f"Falha de conexão com OpenAI: {exc}") from exc
 
 
@@ -81,8 +91,8 @@ def _salvar(credencial):
         os.chmod(CONFIG_DIR, 0o700)
     except OSError:
         pass
-    temporario = f"{AUTH_FILE}.tmp.{os.getpid()}"
-    fd = os.open(temporario, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    import tempfile
+    fd, temporario = tempfile.mkstemp(prefix=".chatgpt_auth.", suffix=".tmp", dir=CONFIG_DIR)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as arquivo:
             json.dump(credencial, arquivo, ensure_ascii=False)
@@ -98,17 +108,34 @@ def _salvar(credencial):
         raise
 
 
+_CAMPOS_TEXTO_CREDENCIAL = (
+    "client_id", "ext_agent_host_id", "issuer", "subject", "email", "id_token",
+    "access_token", "refresh_token", "token_type",
+)
+
+
 def carregar():
     try:
         with open(AUTH_FILE, encoding="utf-8") as arquivo:
             credencial = json.load(arquivo)
-        return credencial if isinstance(credencial, dict) and (
-            credencial.get("client_id") or credencial.get("ext_agent_host_id")
-        ) else None
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
         raise ChatGPTAuthError(f"O arquivo de login ChatGPT está ilegível: {AUTH_FILE}")
+    if not isinstance(credencial, dict):
+        raise ChatGPTAuthError(f"O arquivo de login ChatGPT está inválido: {AUTH_FILE}")
+    for campo in _CAMPOS_TEXTO_CREDENCIAL:
+        valor = credencial.get(campo)
+        if valor is not None and not isinstance(valor, str):
+            raise ChatGPTAuthError(f"O arquivo de login ChatGPT está inválido ({campo}): {AUTH_FILE}")
+    if credencial.get("expires_at") is not None:
+        try:
+            float(credencial["expires_at"])
+        except (TypeError, ValueError):
+            raise ChatGPTAuthError(f"O arquivo de login ChatGPT está inválido (expires_at): {AUTH_FILE}")
+    if not (credencial.get("client_id") or credencial.get("ext_agent_host_id")):
+        return None
+    return credencial
 
 
 def conectado():
@@ -305,7 +332,7 @@ def iniciar_login(_repeticao_invalid_grant=False):
         "access_token": token_data["access_token"],
         "refresh_token": token_data.get("refresh_token", ""),
         "token_type": token_data.get("token_type", "Bearer"),
-        "expires_at": time.time() + int(token_data.get("expires_in", 3600)),
+        "expires_at": time.time() + int(token_data.get("expires_in") or 3600),
         "scopes": scopes,
     }
     with _LOCK:
@@ -319,24 +346,39 @@ def obter_access_token():
         credencial = carregar()
         if not credencial:
             raise ChatGPTAuthError("A conta ChatGPT não está conectada. Escolha OpenAI no menu para entrar.")
-        if float(credencial.get("expires_at", 0)) > time.time() + 90:
-            return credencial["access_token"]
+        try:
+            expira_em = float(credencial.get("expires_at", 0) or 0)
+        except (TypeError, ValueError):
+            expira_em = 0
+        access_token = credencial.get("access_token")
+        if isinstance(access_token, str) and access_token and expira_em > time.time() + 90:
+            return access_token
         refresh_token = credencial.get("refresh_token")
-        if not refresh_token:
+        client_id = credencial.get("client_id")
+        if not isinstance(refresh_token, str) or not refresh_token:
             raise ChatGPTAuthError("A sessão ChatGPT expirou. Escolha OpenAI no menu para entrar novamente.")
+        if not isinstance(client_id, str) or not client_id:
+            raise ChatGPTAuthError("O cadastro OAuth do ChatGPT está incompleto. Entre novamente na sua conta.")
         atualizado = _post_form(TOKEN_URL, {
             "grant_type": "refresh_token",
-            "client_id": credencial["client_id"],
+            "client_id": client_id,
             "refresh_token": refresh_token,
             "resource": RESOURCE,
         })
-        if not atualizado.get("access_token"):
+        novo_token = atualizado.get("access_token")
+        if not isinstance(novo_token, str) or not novo_token:
             raise ChatGPTAuthError("OpenAI não retornou um token renovado. Entre novamente na sua conta.")
-        credencial["access_token"] = atualizado["access_token"]
-        credencial["refresh_token"] = atualizado.get("refresh_token") or refresh_token
-        credencial["expires_at"] = time.time() + int(atualizado.get("expires_in", 3600))
-        if atualizado.get("scope"):
-            credencial["scopes"] = atualizado["scope"].split()
+        credencial["access_token"] = novo_token
+        novo_refresh = atualizado.get("refresh_token")
+        credencial["refresh_token"] = novo_refresh if isinstance(novo_refresh, str) and novo_refresh else refresh_token
+        try:
+            expires_in = int(atualizado.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            expires_in = 3600
+        credencial["expires_at"] = time.time() + max(60, expires_in)
+        escopo = atualizado.get("scope")
+        if isinstance(escopo, str) and escopo:
+            credencial["scopes"] = escopo.split()
         _salvar(credencial)
         return credencial["access_token"]
 
@@ -345,6 +387,8 @@ def listar_modelos(access_token=None):
     token = access_token or obter_access_token()
     response = _get_json(f"{RESOURCE}/models", {"Authorization": f"Bearer {token}"})
     modelos = response.get("models", [])
+    if not isinstance(modelos, list):
+        raise ChatGPTAuthError("A OpenAI retornou uma lista de modelos inválida.")
     disponiveis = []
     for modelo in modelos:
         if not isinstance(modelo, dict) or modelo.get("visibility") != "list":

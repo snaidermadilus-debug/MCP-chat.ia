@@ -130,6 +130,7 @@ Cliente de terminal
 ├── codex_engine.py             # Integração com o Codex App Server
 ├── chatgpt_auth.py             # OAuth oficial “Sign in with ChatGPT”
 ├── test_tuxassist.py           # Suíte de testes Python (script direto)
+├── test_mcp_engenharia.py      # Testes pytest das ferramentas MCP de engenharia
 ├── requirements.txt            # Dependências Python
 ├── .env.example                # Modelo de configuração do servidor web
 ├── .gitignore
@@ -255,7 +256,8 @@ Requisitos de runtime derivados das dependências:
 | `diagnostico_visual.py` | Extrai e renderiza os cartões de diagnóstico produzidos pelo modelo, com cabeçalhos por ícone, trecho, impacto e solução. |
 | `codex_engine.py` | Gerencia o processo `codex app-server`, login por código de dispositivo ou navegador, catálogo de modelos, threads, turnos, streaming de deltas e ponte de ferramentas dinâmicas. |
 | `chatgpt_auth.py` | Implementa OAuth oficial com PKCE, callback loopback em `127.0.0.1`, validação de ID token RS256 via JWKS, armazenamento/renovação de tokens e logout. |
-| `test_tuxassist.py` | Suíte de 21 funções de teste executadas diretamente com `python test_tuxassist.py`. |
+| `test_tuxassist.py` | Suíte de 22 funções de teste executadas diretamente com `python test_tuxassist.py`. |
+| `test_mcp_engenharia.py` | Testes unitários, de segurança e de integração MCP das ferramentas de engenharia, executados com `python -m pytest -q test_mcp_engenharia.py`. |
 | `metadata.json` | Metadados de app AI Studio; declara capacidade de API Gemini do lado do servidor. |
 
 ### Arquivos de configuração e estado
@@ -295,8 +297,9 @@ Definidas em `requirements.txt`:
 | `rich` | `>=13.0` |
 | `prompt-toolkit` | `>=3.0` |
 | `cryptography` | `>=41.0` |
+| `pytest` | `>=8.0` |
 
-O `google-genai` 3.x requer Python 3.11 ou superior. O `prompt-toolkit` é opcional em tempo de execução: sem ele, o cliente usa `input()` e `readline` como fallback.
+O `google-genai` 3.x requer Python 3.11 ou superior. O `prompt-toolkit` é opcional em tempo de execução: sem ele, o cliente usa `input()` e `readline` como fallback. O `pytest` é usado pela suíte `test_mcp_engenharia.py`; `test_tuxassist.py` roda sem dependências externas de teste.
 
 ### Node.js
 
@@ -486,8 +489,9 @@ O cliente de terminal e a interface web podem rodar ao mesmo tempo. Eles são pr
 | Comando | O que faz |
 | --- | --- |
 | `python chat.py` | Inicia o cliente de terminal interativo. |
-| `python test_tuxassist.py` | Executa a suíte completa de testes Python. |
-| `python -m pip install -r requirements.txt` | Instala as dependências Python. |
+| `python test_tuxassist.py` | Executa a suíte completa de testes Python (script direto). |
+| `python -m pytest -q test_mcp_engenharia.py` | Executa os testes pytest das ferramentas MCP de engenharia. |
+| `python -m pip install -r requirements.txt` | Instala as dependências Python, incluindo `pytest`. |
 | `python servidor_mcp.py` | Inicia o servidor MCP diretamente via stdio; normalmente é iniciado por `chat.py`. |
 
 ### Comandos do cliente de terminal
@@ -626,7 +630,7 @@ O servidor e o Vite escutam apenas em `127.0.0.1`. Não há opção de configura
 python test_tuxassist.py
 ```
 
-A suíte é um script com 21 funções de teste (não é pytest) e cobre:
+A suíte é um script com 22 funções de teste (não é pytest) e cobre:
 
 - ferramentas MCP, pastas existentes/vazias/inexistentes, leitura e execução;
 - redação de valores, leitura paginada e bloqueio de arquivos privados;
@@ -636,9 +640,18 @@ A suíte é um script com 21 funções de teste (não é pytest) e cobre:
 - memória de conversa, NLU e comando `/conversas`;
 - navegação com SESSION_HOME, `pwd`, continuidade e recuperação;
 - níveis de permissão, CWD/PROJECT_ROOT/ALLOWED_ROOTS e menu de permissão;
-- OAuth local do ChatGPT, login Codex e ponte de ferramentas do Codex.
+- OAuth local do ChatGPT, login Codex e ponte de ferramentas do Codex;
+- regressões da auditoria de segurança (bloqueios de credenciais, backup, contexto e MCP).
 
 A suíte usa mocks/fakes para as chamadas externas e não precisa de chaves reais de API para a maior parte dos testes.
+
+### Testes das ferramentas MCP de engenharia (pytest)
+
+```sh
+python -m pytest -q test_mcp_engenharia.py
+```
+
+`pytest` está declarado em `requirements.txt` (`>=8.0`). A suíte `test_mcp_engenharia.py` cobre exploração/análise de código, escrita/edição/correção, compilação, gerenciamento de dependências, backup/restauração, validação de projeto, bloqueios de credenciais e integração MCP via stdio.
 
 ### Frontend e TypeScript
 

@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import getpass
 import shlex
+import threading
 import urllib.request
 import urllib.error
 import unicodedata
+import uuid
 import contexto as contexto_modulo
 import redacao as redacao_modulo
 import diagnostico_visual
@@ -35,7 +37,13 @@ from rich import box
 # Tenta importar prompt_toolkit para a caixa de texto avançada
 try:
     from prompt_toolkit import PromptSession
+    from prompt_toolkit.application.current import get_app
+    from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.document import Document
     from prompt_toolkit.history import FileHistory, InMemoryHistory
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.layout.controls import BufferControl, UIContent
     from prompt_toolkit.completion import WordCompleter
     from prompt_toolkit.formatted_text import HTML
     from prompt_toolkit.styles import Style
@@ -62,6 +70,20 @@ VERSAO = "2.8.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TERMUX_HOME = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def clear_terminal():
+    """Limpa o terminal de forma cross-platform sem os.system."""
+    if os.name == "nt":
+        # Windows: usar escape sequence ou imprimir novas linhas
+        print("\033[2J\033[H", end="", flush=True)
+    else:
+        # Linux/macOS/Termux - escape sequence é mais portátil que os.system
+        print("\033[2J\033[H", end="", flush=True)
+
+
+# Alias para compatência backwards
+clear = clear_terminal
 
 # ── Paleta de Cores ────────────────────────────────────────────────────────────
 LARANJA = "#d97757"        # IA: texto das respostas + identidade TuxAssist
@@ -116,6 +138,8 @@ PROVEDORES = cofre.PROVEDORES
 MODELOS_OPENAI_DISPONIVEIS = []
 RAIZES_CAMINHO_AUTORIZADAS = []
 SESSION_HOME_CAMINHO = ""
+# Raízes temporárias de leitura mantidas em sincronia com o contexto da sessão.
+RAIZES_TEMPORARIAS_LEITURA_SESSAO = []
 
 SPINNER_NOME = "dots"
 try:
@@ -140,12 +164,25 @@ TUX = (
     "\\___)=(___/"
 )
 
+FERRAMENTAS_MUTAVEIS = frozenset({"escrever_codigo", "modificar_codigo", "corrigir_erros_codigo"})
+
+
 TOOL_LABEL = {
     "listar_arquivos": "Listar",
     "ler_arquivo": "Ler",
     "procurar_arquivos": "Procurar",
     "executar_comando": "Bash",
     "comando_remoto_esp32": "ESP32",
+    "explorar_projeto": "Explorar",
+    "analisar_codigo": "Analisar",
+    "escrever_codigo": "Escrever",
+    "modificar_codigo": "Modificar",
+    "corrigir_erros_codigo": "Corrigir",
+    "navegar_codigo": "Navegar",
+    "executar_compilacao": "Compilar",
+    "gerenciar_dependencias": "Dependências",
+    "criar_backup_projeto": "Backup",
+    "validar_projeto": "Validar",
 }
 
 COMANDOS = {
@@ -184,6 +221,682 @@ SAFETY_SETTINGS = [
 ] or None
 
 
+def _novo_registro_evidencias(cwd=None):
+    return {
+        "cwd_inicial": os.path.realpath(cwd or os.getcwd()),
+        "sucessos": [],
+        "falhas": [],
+        "arquivos_lidos": {},
+        "arquivos_listados": [],
+        "pastas_listadas": [],
+        "ferramentas": [],
+        "cache_sucesso": {},
+        "recuperacoes": [],
+        "falhas_recuperadas": [],
+        "comandos_executados": [],
+        "testes_executados": [],
+    }
+
+
+def _garantir_evidencias_turno(sessao):
+    evidencias = getattr(sessao, "evidencias_turno", None) if sessao is not None else None
+    if not isinstance(evidencias, dict) or "sucessos" not in evidencias:
+        evidencias = _novo_registro_evidencias()
+        if sessao is not None:
+            try:
+                sessao.evidencias_turno = evidencias
+            except Exception:
+                pass
+    for chave in ("sucessos", "falhas", "arquivos_listados", "pastas_listadas", "ferramentas", "recuperacoes", "falhas_recuperadas", "comandos_executados", "testes_executados"):
+        if not isinstance(evidencias.get(chave), list):
+            evidencias[chave] = []
+    if not isinstance(evidencias.get("arquivos_lidos"), dict):
+        evidencias["arquivos_lidos"] = {}
+    if not isinstance(evidencias.get("cache_sucesso"), dict):
+        evidencias["cache_sucesso"] = {}
+    if not isinstance(evidencias.get("cwd_inicial"), str) or not evidencias["cwd_inicial"]:
+        evidencias["cwd_inicial"] = os.path.realpath(os.getcwd())
+    return evidencias
+
+
+def resetar_evidencias_turno(sessao, cwd=None):
+    """Zera as evidências no início de cada turno; nunca reutiliza o turno anterior."""
+    if sessao is None:
+        return {}
+    evidencias = _novo_registro_evidencias(cwd)
+    try:
+        sessao.evidencias_turno = evidencias
+        sessao.ultima_validacao_evidencias = ""
+        sessao._evidencias_resposta_substituida = False
+        sessao.bloqueios_roteador_turno = {}
+    except Exception:
+        pass
+    return evidencias
+
+
+def _resolver_caminho_evidencia(valor, base):
+    texto = str(valor or "").strip()
+    if not texto:
+        return ""
+    try:
+        if texto in ("$HOME", "${HOME}", "~"):
+            texto = TERMUX_HOME
+        elif texto.startswith("$HOME/"):
+            texto = os.path.join(TERMUX_HOME, texto[len("$HOME/"):])
+        elif texto.startswith("${HOME}/"):
+            texto = os.path.join(TERMUX_HOME, texto[len("${HOME}/"):])
+        else:
+            texto = os.path.expanduser(texto)
+        if not os.path.isabs(texto):
+            texto = os.path.join(base, texto)
+        return os.path.realpath(texto)
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
+def classificar_falha_ferramenta(texto, is_error=False):
+    """Classifica resultado de ferramenta sem tratar warnings como falha."""
+    texto = str(texto or "")
+    normal = _normalizar_texto_intencao(texto)
+    if re.search(r"\b(?:timeout(?:error)?|timed out|tempo limite|excedeu o limite)\b", normal):
+        return "timeout"
+    if re.search(r"\b(?:permission denied|permissao negada|acesso negado|permissionerror)\b", normal):
+        return "permissao"
+    if re.search(r"\b(?:syntaxerror|erro de sintaxe|invalid syntax)\b", normal):
+        return "sintaxe"
+    if re.search(
+        r"\b(?:connection(?:error|refused|reset|aborted|closed)|connection refused|connection reset|"
+        r"connection aborted|connection closed|falha de conexao|conexao encerrada|broken pipe|network is unreachable)\b",
+        normal,
+    ):
+        return "conexao"
+    if (
+        "chamada bash bloqueada porque o conteudo nao parece um comando" in normal
+        or "bash bloqueado pelo roteador de intencao" in normal
+        or "mesma chamada bash ja foi recusada" in normal
+    ):
+        return "roteamento"
+    if is_error:
+        return "ferramenta"
+    if texto.lower().startswith(("erro", "falha", "o usuário negou", "leitura bloqueada", "o arquivo parece binário", "comando interrompido")):
+        return "ferramenta"
+    codigo = re.search(r"\[código de retorno:\s*(-?\d+)\]", texto, re.IGNORECASE)
+    if codigo and int(codigo.group(1)) != 0:
+        return "codigo_retorno"
+    if re.search(r"(?im)^.*\b(?:deprecationwarning|runtimewarning|syntaxwarning|warning)\b", texto):
+        return "warning"
+    return ""
+
+
+def _chave_cache_ferramenta(nome, args):
+    try:
+        return f"{nome}:{json.dumps(args or {}, sort_keys=True, ensure_ascii=False, separators=(',', ':'))}"
+    except (TypeError, ValueError):
+        return ""
+
+
+FERRAMENTAS_LEITURA_DEDUPLICAVEIS = frozenset({
+    "listar_arquivos", "ler_arquivo", "procurar_arquivos",
+    "explorar_projeto", "analisar_codigo", "navegar_codigo",
+})
+
+
+def preparar_recuperacao_evidencias(sessao, resposta, problemas, limite=2):
+    """Cria uma continuação limitada quando a resposta final não passou pela evidência."""
+    if not getattr(sessao, "pedido_analise_turno", False):
+        return ""
+    if not getattr(sessao, "_evidencias_resposta_substituida", False):
+        return ""
+    evidencias = _garantir_evidencias_turno(sessao)
+    if len(evidencias["recuperacoes"]) >= limite:
+        return ""
+    if any("negou" in str(f.get("erro", "")).lower() for f in evidencias["falhas"]):
+        return ""
+    motivo = "; ".join(str(p) for p in (problemas or [])[:5]) or "faltam evidências para validar a resposta"
+    falhas = evidencias["falhas"][-4:]
+    detalhes = "\n".join(
+        f"- {f.get('ferramenta')}: {f.get('erro')}" for f in falhas
+    ) or "- Nenhuma ferramenta foi registrada como concluída neste turno."
+    tent = len(evidencias["recuperacoes"]) + 1
+    evidencias["recuperacoes"].append({"tentativa": tent, "motivo": motivo, "falhas": detalhes})
+    return (
+        "A resposta anterior foi retida pela validação de evidências. Continue automaticamente a mesma tarefa, "
+        "sem pedir uma nova mensagem ao usuário. O que falta: " + motivo + ".\n"
+        "Falhas originais registradas (preserve os detalhes; não as declare resolvidas sem nova evidência):\n" + detalhes + "\n"
+        "Use o CWD e o escopo já definidos. Se uma leitura falhou, corrija o alvo/argumento e escolha a ferramenta MCP adequada; "
+        "para análise de projeto use explorar_projeto/analisar_codigo e, para testes, validar_projeto ou executar_comando. "
+        "Não repita operações somente leitura que já tiveram sucesso; use os resultados já presentes no histórico. "
+        "Não modifique arquivos. Após recuperar dados reais, valide novamente e conclua; se não der, diga precisamente o que não foi verificado. "
+        f"Tentativa de recuperação {tent}/{limite}. Resposta retida: {str(resposta or '')[:800]}"
+    )
+
+
+def _registrar_evidencia_turno(sessao, nome, args, texto, falha, cwd_antes=None):
+    """Registra sucesso/falha, arquivos lidos e linhas efetivamente retornadas pelas ferramentas."""
+    if sessao is None:
+        return None
+    evidencias = _garantir_evidencias_turno(sessao)
+    args = args if isinstance(args, dict) else {}
+    base = os.path.realpath(cwd_antes or os.getcwd())
+    alvo_bruto = args.get("pasta")
+    if alvo_bruto in (None, ""):
+        alvo_bruto = args.get("arquivo")
+    if alvo_bruto in (None, ""):
+        alvo_bruto = args.get("caminho")
+    if alvo_bruto in (None, ""):
+        alvo_bruto = args.get("alvo")
+    if alvo_bruto in (None, ""):
+        alvo_bruto = args.get("comando", "")
+    alvo = redigir(alvo_bruto)[:180]
+    tipo_erro = classificar_falha_ferramenta(texto, is_error=falha)
+    registro = {"ferramenta": str(nome), "ok": not falha, "alvo": alvo, "cwd": base}
+    if tipo_erro == "warning":
+        registro["aviso"] = True
+    elif tipo_erro:
+        registro["tipo_erro"] = tipo_erro
+    evidencias["ferramentas"].append(registro)
+    contexto_tarefa = getattr(sessao, "contexto", None)
+    if contexto_tarefa and hasattr(contexto_tarefa, "registrar_evento_tarefa"):
+        try:
+            contexto_tarefa.registrar_evento_tarefa(
+                nome, texto, not falha and tipo_erro != "warning", alvo=alvo, tipo_erro=tipo_erro
+            )
+        except (OSError, TypeError, ValueError):
+            pass
+    if falha and tipo_erro == "roteamento":
+        registro_bloqueio = next((
+            item for item in evidencias["falhas_recuperadas"]
+            if item.get("tipo") == "roteamento" and item.get("ferramenta") == str(nome)
+            and item.get("alvo") == alvo
+        ), None)
+        if registro_bloqueio:
+            registro_bloqueio["ocorrencias"] = int(registro_bloqueio.get("ocorrencias", 1)) + 1
+        else:
+            evidencias["falhas_recuperadas"].append({
+                "ferramenta": str(nome), "alvo": alvo, "erro": redigir(str(texto or "")),
+                "tipo": "roteamento", "ocorrencias": 1,
+            })
+        if contexto_tarefa and hasattr(contexto_tarefa, "salvar_evidencias_tarefa"):
+            contexto_tarefa.salvar_evidencias_tarefa(evidencias)
+        return registro
+    if falha:
+        erro = next(
+            (linha.strip() for linha in str(texto or "").splitlines() if linha.strip()),
+            "falha sem detalhes",
+        )
+        evidencias["falhas"].append({**registro, "erro": redigir(str(texto or erro))})
+        if contexto_tarefa and hasattr(contexto_tarefa, "salvar_evidencias_tarefa"):
+            contexto_tarefa.salvar_evidencias_tarefa(evidencias)
+        return registro
+    evidencias["sucessos"].append(registro)
+    if nome == "executar_comando":
+        comando = redigir(args.get("comando", ""))
+        if comando:
+            evidencias["comandos_executados"].append(comando)
+            if re.search(r"(?i)(?:pytest|unittest|\btest\b|\bnpm\s+run\s+test|\bvitest\b|\bjest\b)", comando):
+                evidencias["testes_executados"].append(comando)
+    elif nome == "validar_projeto" and re.search(
+        r"(?im)^testes:\s*(?!n[aã]o executados\b).+", str(texto or "")
+    ):
+        evidencias["testes_executados"].append("validar_projeto: " + redigir(texto)[:500])
+    try:
+        if nome == "ler_arquivo":
+            real = _resolver_caminho_evidencia(args.get("arquivo", ""), base)
+            if real:
+                linhas = sorted({
+                    int(m.group(1))
+                    for m in re.finditer(r"(?m)^\s*(\d+):", str(texto or ""))
+                })
+                _registrar_arquivo_lido_evidencia(evidencias, real, base, linhas=linhas)
+        elif nome == "listar_arquivos":
+            match_abs = re.search(r"Absoluto:\s*([^\)\n]+)\)", str(texto or ""))
+            base_lista = match_abs.group(1).strip() if match_abs else base
+            real_pasta = _resolver_caminho_evidencia(args.get("pasta") or ".", base)
+            if real_pasta and real_pasta not in evidencias["pastas_listadas"]:
+                evidencias["pastas_listadas"].append(real_pasta)
+            for linha in str(texto or "").splitlines():
+                if linha.startswith("[ARQ]"):
+                    nome_rel = linha[len("[ARQ]"):].strip().rsplit(" (", 1)[0].strip()
+                    real_arq = _resolver_caminho_evidencia(nome_rel, base_lista)
+                    if real_arq and real_arq not in evidencias["arquivos_listados"]:
+                        evidencias["arquivos_listados"].append(real_arq)
+                elif linha.startswith("[DIR]"):
+                    nome_rel = linha[len("[DIR]"):].strip().rstrip("/")
+                    real_dir = _resolver_caminho_evidencia(nome_rel, base_lista)
+                    if real_dir and os.path.isdir(real_dir) and real_dir not in evidencias["pastas_listadas"]:
+                        evidencias["pastas_listadas"].append(real_dir)
+        elif nome == "procurar_arquivos":
+            real_busca = _resolver_caminho_evidencia(args.get("pasta") or ".", base)
+            if real_busca and real_busca not in evidencias["pastas_listadas"]:
+                evidencias["pastas_listadas"].append(real_busca)
+            for linha in str(texto or "").splitlines():
+                if linha.startswith("[ARQ]"):
+                    nome_rel = linha[len("[ARQ]"):].strip()
+                    real_arq = _resolver_caminho_evidencia(nome_rel, real_busca or base)
+                    if real_arq and real_arq not in evidencias["arquivos_listados"]:
+                        evidencias["arquivos_listados"].append(real_arq)
+        elif nome in (
+            "explorar_projeto", "analisar_codigo", "validar_projeto",
+            "navegar_codigo", "corrigir_erros_codigo",
+        ):
+            alvo_pasta = (
+                args.get("pasta") or args.get("caminho") or args.get("alvo")
+                or args.get("projeto") or "."
+            )
+            real = _resolver_caminho_evidencia(alvo_pasta, base)
+            if real and os.path.isdir(real) and real not in evidencias["pastas_listadas"]:
+                evidencias["pastas_listadas"].append(real)
+            texto_str = str(texto or "")
+            # Cabeçalhos de analisar_codigo: "• caminho.py (N linhas)" — o tool leu o arquivo inteiro.
+            if nome == "analisar_codigo":
+                base_analise = real if real and os.path.isdir(real) else base
+                for cab in re.finditer(
+                    r"(?m)^\s*•\s+([^\s(]+)\s+\((\d+)\s+linhas?\)", texto_str
+                ):
+                    real_arq = _resolver_caminho_evidencia(cab.group(1), base_analise)
+                    if not real_arq:
+                        continue
+                    total = max(0, int(cab.group(2)))
+                    _registrar_arquivo_lido_evidencia(
+                        evidencias, real_arq, base, intervalos=[(1, total)] if total else None
+                    )
+            # Referências "arquivo:linha" produzidas por análise/navegação/validação.
+            base_ref = real if real and os.path.isdir(real) else base
+            for ref in re.finditer(
+                r"(?<![\w/.-])((?:[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z][A-Za-z0-9_]{0,7}):L?(\d+)(?:[–-]L?(\d+))?",
+                texto_str,
+            ):
+                real_arq = _resolver_caminho_evidencia(ref.group(1), base_ref)
+                if not real_arq or not os.path.isfile(real_arq):
+                    continue
+                try:
+                    inicio = int(ref.group(2))
+                    fim = int(ref.group(3)) if ref.group(3) else inicio
+                except (TypeError, ValueError):
+                    continue
+                if fim < inicio:
+                    inicio, fim = fim, inicio
+                _registrar_arquivo_lido_evidencia(
+                    evidencias, real_arq, base,
+                    linhas=[inicio] if fim == inicio else None,
+                    intervalos=[(inicio, fim)] if fim > inicio else None,
+                )
+    except (OSError, TypeError, ValueError):
+        pass
+    if contexto_tarefa and hasattr(contexto_tarefa, "salvar_evidencias_tarefa"):
+        contexto_tarefa.salvar_evidencias_tarefa(evidencias)
+    return registro
+
+
+def _registrar_arquivo_lido_evidencia(evidencias, real, base, linhas=None, intervalos=None):
+    if not real:
+        return
+    registro = evidencias["arquivos_lidos"].setdefault(
+        real, {"linhas": [], "intervalos": [], "cwd": base}
+    )
+    if not isinstance(registro.get("linhas"), list):
+        registro["linhas"] = []
+    if not isinstance(registro.get("intervalos"), list):
+        registro["intervalos"] = []
+    if linhas:
+        try:
+            registro["linhas"] = sorted(
+                set(registro["linhas"]) | {int(n) for n in linhas if int(n) >= 1}
+            )
+        except (TypeError, ValueError):
+            pass
+    for par in intervalos or []:
+        try:
+            inicio, fim = int(par[0]), int(par[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if inicio >= 1 and fim >= inicio and fim <= 200_000 and [inicio, fim] not in registro["intervalos"]:
+            registro["intervalos"].append([inicio, fim])
+
+
+def _linha_consta_evidencia(dados, linha):
+    try:
+        numero = int(linha)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(dados, dict):
+        return False
+    if numero in set(dados.get("linhas", []) or []):
+        return True
+    for par in dados.get("intervalos", []) or []:
+        try:
+            if int(par[0]) <= numero <= int(par[1]):
+                return True
+        except (TypeError, ValueError, IndexError):
+            continue
+    return False
+
+
+def _resumir_dados_arquivo_evidencia(dados):
+    if not isinstance(dados, dict):
+        return "sem linhas registradas"
+    partes = []
+    linhas = _resumir_linhas_evidencia(dados.get("linhas", []))
+    if linhas != "sem linhas registradas":
+        partes.append(linhas)
+    for par in dados.get("intervalos", []) or []:
+        try:
+            partes.append(f"{int(par[0])}-{int(par[1])}")
+        except (TypeError, ValueError, IndexError):
+            continue
+    return ", ".join(partes) if partes else "sem linhas registradas"
+
+
+def _resumir_linhas_evidencia(linhas):
+    try:
+        ordenadas = sorted({int(x) for x in (linhas or [])})
+    except (TypeError, ValueError):
+        return "sem linhas registradas"
+    if not ordenadas:
+        return "sem linhas registradas"
+    grupos = []
+    inicio = anterior = ordenadas[0]
+    for numero in ordenadas[1:]:
+        if numero == anterior + 1:
+            anterior = numero
+            continue
+        grupos.append(f"{inicio}-{anterior}" if inicio != anterior else str(inicio))
+        inicio = anterior = numero
+    grupos.append(f"{inicio}-{anterior}" if inicio != anterior else str(inicio))
+    return ", ".join(grupos[:8]) + ("…" if len(grupos) > 8 else "")
+
+
+def resumo_evidencias_turno(sessao):
+    """Resumo determinístico das evidências do turno atual para o system prompt."""
+    evidencias = _garantir_evidencias_turno(sessao)
+    origem = "tarefa retomada" if getattr(sessao, "evidencias_tarefa_persistidas", False) else "turno atual"
+    linhas = [f"\n\nEVIDÊNCIAS DA {origem.upper()} (fonte única; não misture tarefas ou projetos):"]
+    if not evidencias["ferramentas"]:
+        linhas.append("- Nenhuma ferramenta executada ainda neste turno.")
+    for registro in evidencias["sucessos"][-10:]:
+        linhas.append(f"- SUCESSO {registro['ferramenta']}: {registro['alvo']}".rstrip(": "))
+    for registro in evidencias["falhas"][-10:]:
+        linhas.append(f"- FALHA {registro['ferramenta']}: {registro['alvo']} — {registro['erro']}")
+    for arquivo, dados in list(evidencias["arquivos_lidos"].items())[-10:]:
+        linhas.append(
+            f"- ARQUIVO LIDO: {arquivo} (linhas {_resumir_dados_arquivo_evidencia(dados)})"
+        )
+    for arquivo in evidencias["arquivos_listados"][-10:]:
+        linhas.append(f"- ARQUIVO LISTADO: {arquivo}")
+    for pasta in evidencias["pastas_listadas"][-10:]:
+        linhas.append(f"- PASTA EXPLORADA/LISTADA: {pasta}")
+    for comando in evidencias["comandos_executados"][-8:]:
+        linhas.append(f"- COMANDO EXECUTADO: {comando}")
+    for teste in evidencias["testes_executados"][-5:]:
+        linhas.append(f"- TESTE EXECUTADO: {teste}")
+    for falha in evidencias["falhas_recuperadas"][-5:]:
+        linhas.append(f"- FALHA RECUPERADA {falha.get('ferramenta')}: {falha.get('erro')}")
+    linhas.append(
+        "- Se houver FALHA, não afirme leitura/exploração do alvo e interrompa conclusões dependentes. "
+        "Cite somente arquivos/linhas efetivamente lidos nesta tarefa."
+    )
+    return "\n".join(linhas)
+
+
+_EXTENSOES_CITAVEIS_RESPOSTA = {
+    ".py", ".pyw", ".txt", ".md", ".rst", ".json", ".jsonc", ".js", ".jsx", ".mjs",
+    ".cjs", ".ts", ".tsx", ".html", ".htm", ".css", ".scss", ".c", ".h", ".cc",
+    ".cpp", ".hpp", ".rs", ".go", ".java", ".kt", ".kts", ".sh", ".bash", ".zsh",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".sql", ".csv",
+    ".tsv", ".env", ".lock", ".log",
+}
+
+
+def _caminhos_citados_resposta(texto):
+    achados = []
+    padrao = re.compile(
+        r"(?<![\w/.-])((?:\.{1,2}/|~/|/)?[\w.@+-]+(?:/[\w.@+-]+)*\.[A-Za-z][A-Za-z0-9_]{0,7})(?::(\d+))?"
+    )
+    for match in padrao.finditer(str(texto or "")):
+        caminho = match.group(1).strip("`'\".,;:)]}")
+        linha = int(match.group(2)) if match.group(2) else None
+        base = os.path.basename(caminho).lower()
+        ext = os.path.splitext(base)[1]
+        if not (base.startswith(".env") or ext in _EXTENSOES_CITAVEIS_RESPOSTA):
+            continue
+        if "://" in caminho:
+            continue
+        achados.append((caminho, linha))
+    return achados
+
+
+def _evidencia_para_citacao(caminho, evidencias):
+    lidos = evidencias.get("arquivos_lidos", {})
+    base_cwd = evidencias.get("cwd_inicial") or os.getcwd()
+    candidato_abs = _resolver_caminho_evidencia(caminho, base_cwd)
+    if candidato_abs in lidos:
+        return candidato_abs, lidos[candidato_abs]
+    for registro in evidencias.get("sucessos", []):
+        real = _resolver_caminho_evidencia(caminho, registro.get("cwd") or base_cwd)
+        if real in lidos:
+            return real, lidos[real]
+    limpo = caminho.lstrip("./")
+    for real, dados in lidos.items():
+        if real == caminho or real.endswith("/" + limpo) or os.path.basename(real) == limpo:
+            return real, dados
+    listados = evidencias.get("arquivos_listados", [])
+    if candidato_abs in listados:
+        return candidato_abs, None
+    for real in listados:
+        if real.endswith("/" + limpo) or os.path.basename(real) == limpo:
+            return real, None
+    for pasta in evidencias.get("pastas_listadas", []):
+        if candidato_abs == pasta or (candidato_abs and candidato_abs.startswith(pasta.rstrip("/") + "/")):
+            return candidato_abs, None
+    return "", None
+
+
+def _resposta_admite_falha(normal):
+    return bool(re.search(
+        r"\b(?:nao foi possivel|nao consegui|nao conseguiu|nao verifiquei|sem evidencia|"
+        r"falh\w*|erro ao|bloquead[oa]|interrompi|nao ha evidencia|nao pude|"
+        r"nao existe|nao encontrei|nao encontrado|inexistente|ausente)\b",
+        normal,
+    ))
+
+
+def _afirmou_erro_confirmado(normal):
+    for match in re.finditer(r"\b(?:erro\s+confirmado|erros\s+confirmados)\b", normal):
+        antes = normal[max(0, match.start() - 48):match.start()]
+        if not re.search(r"\b(?:nao|nenhum|sem|nao ha|nao existe|nao foi)\b", antes):
+            return True
+    return False
+
+
+def validar_resposta_evidencias(resposta, sessao, pedido_analise=None):
+    """Valida a resposta contra as evidências registradas neste turno.
+
+    Retorna (texto_final, problemas). Respostas dependentes de exploração/leitura
+    sem evidência válida (ou após falha) são substituídas por uma declaração
+    explícita de 'Não foi possível verificar'. Citações de linhas não lidas ou
+    campos ausentes em achados recebem uma nota de validação.
+    """
+    texto = str(resposta or "")
+    evidencias = _garantir_evidencias_turno(sessao)
+    if pedido_analise is None:
+        pedido_analise = bool(getattr(sessao, "pedido_analise_turno", False))
+    if not texto.strip():
+        if sessao is not None:
+            try:
+                sessao.ultima_validacao_evidencias = "ok"
+            except Exception:
+                pass
+        return texto, []
+    problemas = []
+    graves = []
+    falhas = evidencias.get("falhas", [])
+    sucessos = evidencias.get("sucessos", [])
+    lidos = evidencias.get("arquivos_lidos", {})
+    listados = evidencias.get("arquivos_listados", [])
+    pastas = evidencias.get("pastas_listadas", [])
+    ferramentas_usadas = bool(evidencias.get("ferramentas"))
+    tem_exploracao = bool(
+        lidos or listados or pastas or any(
+            s.get("ferramenta") in (
+                "ler_arquivo", "listar_arquivos", "procurar_arquivos",
+                "explorar_projeto", "analisar_codigo", "navegar_codigo",
+                "validar_projeto", "executar_comando",
+            )
+            for s in sucessos
+        )
+    )
+    normal = _normalizar_texto_intencao(texto)
+    admite_falha = _resposta_admite_falha(normal)
+    afirmacao_dependente = bool(re.search(
+        r"\b(?:analisei|explorei|verifiquei|identifiquei|encontrei|listei|inspecionei|"
+        r"li o|li a|li os|li as|o arquivo\b[^.\n]{0,80}\b(?:contem|possui|tem|apresenta)|"
+        r"o codigo\b[^.\n]{0,80}\b(?:tem|possui|apresenta)|as funcoes|os imports)\b",
+        normal,
+    )) or _afirmou_erro_confirmado(normal)
+    citacoes = _caminhos_citados_resposta(texto)
+
+    if falhas and not tem_exploracao and not admite_falha and (pedido_analise or afirmacao_dependente):
+        motivos_falha = "; ".join(
+            f"{f['ferramenta']} falhou ({f['erro'][:120]})" for f in falhas[-3:]
+        )
+        graves.append(f"exploração/leitura falhou sem evidência válida: {motivos_falha}")
+
+    if pedido_analise and not ferramentas_usadas and not admite_falha:
+        graves.append("nenhuma ferramenta foi executada neste turno para sustentar a análise")
+    afirma_testes = bool(re.search(
+        r"\b(?:testes? (?:executados|realizados|rodados|passaram|conclu[ií]dos)|executei os testes|rodei os testes)\b",
+        normal,
+    )) and not bool(re.search(r"\b(?:nao|não) (?:foram )?(?:executados|realizados|rodados)\b", normal))
+    if afirma_testes and not evidencias.get("testes_executados"):
+        graves.append("resposta afirma execução de testes sem comando ou resultado de teste registrado neste turno")
+
+    for falha in falhas:
+        alvo = str(falha.get("alvo") or "").strip().strip("'\"")
+        nome_alvo = os.path.basename(alvo) if alvo else ""
+        if len(nome_alvo) < 3:
+            continue
+        alvo_lower = nome_alvo.lower()
+        if alvo_lower not in normal:
+            continue
+        if re.search(rf"\b(?:li|leia|leitura|analisei|verifiquei|identifiquei|encontrei)\b[^.\n]{{0,80}}{re.escape(alvo_lower)}", normal) or \
+           re.search(rf"{re.escape(alvo_lower)}[^.\n]{{0,80}}\b(?:lido|analisado|verificado|contem|possui)\b", normal):
+            if not admite_falha:
+                graves.append(
+                    f"resposta afirma leitura/análise de '{nome_alvo}', mas a ferramenta falhou nesse alvo"
+                )
+
+    if pedido_analise or ferramentas_usadas or any(linha is not None for _, linha in citacoes):
+        nao_verificadas = []
+        linhas_invalidas = []
+        for caminho, linha in citacoes:
+            real, dados = _evidencia_para_citacao(caminho, evidencias)
+            if not real:
+                alvo_citado = os.path.basename(caminho.rstrip("/"))
+                falhou_esse_alvo = any(
+                    os.path.basename(str(f.get("alvo") or "").strip().strip("'\"")) == alvo_citado
+                    for f in falhas
+                )
+                if falhou_esse_alvo:
+                    if not admite_falha:
+                        graves.append(
+                            f"citação de alvo cuja ferramenta falhou neste turno sem admitir a falha: {caminho}"
+                        )
+                    continue
+                nao_verificadas.append(caminho)
+                continue
+            if linha is not None:
+                if dados is None:
+                    linhas_invalidas.append(f"{caminho}:{linha} (arquivo não lido neste turno)")
+                elif not dados.get("linhas") and not dados.get("intervalos"):
+                    linhas_invalidas.append(f"{caminho}:{linha} (linhas não registradas)")
+                elif not _linha_consta_evidencia(dados, linha):
+                    linhas_invalidas.append(
+                        f"{caminho}:{linha} (fora das linhas lidas: "
+                        f"{_resumir_dados_arquivo_evidencia(dados)})"
+                    )
+        if nao_verificadas:
+            graves.append(
+                "citação sem leitura/lista neste turno: "
+                + ", ".join(dict.fromkeys(nao_verificadas))[:240]
+            )
+        if linhas_invalidas:
+            problemas.append(
+                "linha citada sem evidência de leitura neste turno: "
+                + ", ".join(dict.fromkeys(linhas_invalidas))[:300]
+            )
+
+    if _afirmou_erro_confirmado(normal):
+        if not lidos:
+            if pedido_analise or falhas or not admite_falha:
+                graves.append("'Erro confirmado' afirmado sem nenhum arquivo lido neste turno")
+        else:
+            citacoes_com_linha = [(c, l) for c, l in citacoes if l is not None]
+            evidencia_lida_valida = False
+            if citacoes_com_linha:
+                for caminho, linha in citacoes_com_linha:
+                    real, dados = _evidencia_para_citacao(caminho, evidencias)
+                    if (real and real in lidos and dados is not None
+                            and _linha_consta_evidencia(dados, linha)):
+                        evidencia_lida_valida = True
+                        break
+                if not evidencia_lida_valida:
+                    graves.append(
+                        "'Erro confirmado' sem citação de linha de arquivo efetivamente lido neste turno"
+                    )
+            else:
+                for caminho, _ in citacoes:
+                    real, _ = _evidencia_para_citacao(caminho, evidencias)
+                    if real and real in lidos:
+                        evidencia_lida_valida = True
+                        break
+                if not evidencia_lida_valida:
+                    graves.append(
+                        "'Erro confirmado' sem citação de arquivo efetivamente lido neste turno"
+                    )
+            campos = ("arquivo", "linha", "trecho", "explicacao", "impacto", "confianca", "metodo")
+            faltando = [campo for campo in campos if not re.search(rf"\b{campo}\b", normal)]
+            if faltando:
+                problemas.append(
+                    "achado 'Erro confirmado' sem os campos obrigatórios: " + ", ".join(faltando)
+                )
+
+    if graves:
+        problemas = graves + [p for p in problemas if p not in graves]
+        motivos = "; ".join(problemas)
+        falhas_txt = "; ".join(
+            f"{f['ferramenta']}: {f['erro'][:160]}" for f in falhas[-4:]
+        )
+        texto_final = (
+            "[VALIDAÇÃO DE EVIDÊNCIAS] Resposta substituída: não há evidência suficiente "
+            "neste turno para sustentar as conclusões.\n"
+            f"Motivos: {motivos}.\n"
+            + (f"Falhas registradas: {falhas_txt}.\n" if falhas_txt else "")
+            + "Classificação: Não foi possível verificar.\n"
+            "Interrompi as conclusões dependentes da exploração/leitura. "
+            "Reexecute as ferramentas necessárias antes de afirmar achados."
+        )
+        substituida = True
+    else:
+        texto_final = texto
+        if problemas:
+            nota = (
+                "\n\n[VALIDAÇÃO DE EVIDÊNCIAS] "
+                + "; ".join(problemas)[:500]
+                + ". Classifique o que não pôde ser confirmado como 'Não foi possível verificar'."
+            )
+            if "[VALIDAÇÃO DE EVIDÊNCIAS]" not in texto:
+                texto_final = texto.rstrip() + nota
+        substituida = False
+
+    if sessao is not None:
+        try:
+            sessao.ultima_validacao_evidencias = "; ".join(problemas) if problemas else "ok"
+            sessao._evidencias_resposta_substituida = substituida
+        except Exception:
+            pass
+    return texto_final, problemas
+
+
 class Sessao:
     """Guarda o estado da sessão do TuxAssist."""
 
@@ -201,11 +914,23 @@ class Sessao:
         self.ferramentas = []
         self.modo_saida = "normal"
         self.modo_diagnostico_turno = False
+        # None = chamada direta/teste sem rastreio de intenção; no loop principal
+        # é sempre substituído por detectar_intencoes_usuario(...).
+        self.intencoes_turno = None
+        self.texto_usuario_turno = ""
+        self.pastas_autorizadas_turno = []
+        self.escopo_turno = ""
+        self.evidencias_turno = _novo_registro_evidencias()
+        self.pedido_analise_turno = False
+        self.ultima_validacao_evidencias = ""
+        self._evidencias_resposta_substituida = False
+        self.bloqueios_roteador_turno = {}
 
 
 _SEGREDOS = set()
 _PADROES_CHAVE = re.compile(
     r"(AIza[0-9A-Za-z_\-]{30,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,}|"
+    r"nvapi-[A-Za-z0-9_\-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
     r"mfa\.[\w-]{80,}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,})"
 )
@@ -224,35 +949,56 @@ def redigir(texto):
 
 
 def pedido_de_diagnostico_visual(texto, arquivo_ativo=False):
-    """Detecta pedidos de revisão/correção de código sem tratar conversa geral como auditoria."""
-    normalizado = str(texto or "").lower()
-    verbo = re.search(r"\b(analis\w*|diagn[oó]stic\w*|audit\w*|revis\w*|debug\w*|depur\w*|corrig\w*|corrij\w*|verific\w*|test\w*)\b", normalizado)
-    alvo = re.search(r"\b(c[oó]dig\w*|arquivo\w*|script\w*|fun[cç][aã]o\w*|bug\w*|erro\w*|program\w*)\b", normalizado)
+    """Detecta pedidos de revisão/leitura/análise de código sem tratar conversa geral como auditoria."""
+    normalizado = _normalizar_texto_intencao(texto)
+    verbo = re.search(
+        r"\b(analis\w*|leitura|ler|leia|diagnostic\w*|audit\w*|revis\w*|debug\w*|depur\w*|"
+        r"corrig\w*|corrij\w*|verific\w*|test\w*|examin\w*|inspec\w*|estud\w*)\b",
+        normalizado,
+    )
+    alvo = re.search(
+        r"\b(codig\w*|arquivo\w*|script\w*|funcao\w*|classe\w*|bug\w*|erro\w*|"
+        r"program\w*|projeto\w*|pasta\w*|diretorio\w*|repositorio\w*|modulo\w*)\b",
+        normalizado,
+    )
     return bool(verbo and (alvo or arquivo_ativo))
 
 
 def mostrar_resposta_diagnostica(resposta):
-    """Exibe cartões coloridos; se o modelo não seguiu o formato, conserva resposta Markdown."""
-    if not diagnostico_visual.renderizar_resposta(console, resposta):
-        console.print(Markdown(str(resposta or ""), style=LARANJA, code_theme="monokai"))
+    """Mostra um único relatório Markdown, mantendo evidências e logs fora da apresentação."""
+    if str(resposta or "").strip():
+        console.print(Markdown(str(resposta), style=LARANJA, code_theme="monokai"))
 
 
 def contem_chave(texto):
+    texto = str(texto or "")
     if _PADROES_CHAVE.search(texto):
         return True
-    return any(s in texto for s in _SEGREDOS)
+    if any(s in texto for s in _SEGREDOS):
+        return True
+    return redacao_modulo.redigir_conteudo(texto) != texto
 
 
 def _gravar_json_privado(caminho, dados):
-    tmp = f"{caminho}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, caminho)
+    pasta = os.path.dirname(os.path.abspath(caminho))
+    os.makedirs(pasta, exist_ok=True)
+    tmp = f"{caminho}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(caminho, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(dados, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, caminho)
+        try:
+            os.chmod(caminho, 0o600)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def carregar_config():
@@ -261,7 +1007,8 @@ def carregar_config():
         if os.path.exists(caminho):
             try:
                 with open(caminho, "r", encoding="utf-8") as f:
-                    config = json.load(f)
+                    carregado = json.load(f)
+                config = carregado if isinstance(carregado, dict) else {}
                 break
             except Exception:
                 config = {}
@@ -404,6 +1151,7 @@ def _modelo_padrao(provedor):
     return {
         "gemini": "gemini-3.8-flash",
         "groq": "llama-3.3-70b-versatile",
+        "nvidia": "",
     }.get(provedor, "")
 
 
@@ -412,15 +1160,55 @@ def _modelo_compativel_com_provedor(provedor, modelo):
     if not modelo:
         return False
     if provedor == "gemini":
-        return not modelo.startswith(("gpt-", "openai/", "llama", "mixtral", "gemma"))
+        return not modelo.startswith(("gpt-", "openai/", "llama", "mixtral", "gemma", "o1", "o3", "o4", "claude-", "chatgpt-"))
     if provedor == "groq":
-        return not modelo.startswith(("gemini-", "gpt-6", "gpt-5", "claude-"))
+        return not modelo.startswith(("gemini-", "gpt-6", "gpt-5", "gpt-4", "claude-", "o1", "o3", "o4"))
+    if provedor == "nvidia":
+        return not modelo.startswith(("gemini-", "gpt-6", "gpt-5", "gpt-4", "claude-", "o1", "o3", "o4", "chatgpt-"))
     return True
+
+
+def _entrada_setup(prompt=""):
+    try:
+        return input(prompt)
+    except EOFError as erro:
+        raise RuntimeError("Entrada encerrada durante a configuração do provedor.") from erro
+
+
+def selecionar_melhor_modelo_nvidia(modelos):
+    """Escolhe somente dentro da lista remota já validada.
+
+    Preserva o ID exato do Nemotron 3.5 Super VL 120B-A12B quando ele veio da
+    API; caso contrário prioriza modelos maiores/instruídos sem inventar IDs.
+    """
+    if not modelos:
+        return ""
+    from nvidia_auth import NVIDIA_MODELO_PREFERIDO
+    if NVIDIA_MODELO_PREFERIDO in modelos:
+        return NVIDIA_MODELO_PREFERIDO
+    return max(modelos, key=lambda m: ("120b" in m.lower() or "70b" in m.lower(), "instruct" in m.lower()))
+
+
+def _executar_coro_sync(fabrica_coro):
+    """Executa uma fábrica de corrotina em contexto síncrono com segurança.
+
+    Se já houver um event loop ativo (por exemplo, setup_ia chamado dentro da
+    main assíncrona), usa uma thread dedicada: não aninha loops, não deixa
+    corrotina sem await e propaga a exceção original.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(fabrica_coro())
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(lambda: asyncio.run(fabrica_coro())).result()
 
 
 def setup_ia(config, mudar_agora=False):
     global MODELOS_OPENAI_DISPONIVEIS
-    os.system("clear")
+    clear()
     banner()
 
     p_salvo = config.get("provedor_atual")
@@ -435,33 +1223,45 @@ def setup_ia(config, mudar_agora=False):
         print(f"{C_AMBAR}⚠{C_RESET} Biblioteca 'cryptography' ausente: as chaves não podem ser salvas. "
               f"Instale com: pkg install python-cryptography")
 
-    print(f"\n{C_LARANJA}●{C_RESET} {C_BOLD}Escolha o motor de Inteligência Artificial{C_RESET}")
-    print(f"  {C_CINZA}1){C_RESET} Gemini (Google)")
-    print(f"  {C_CINZA}2){C_RESET} Groq (Llama, Mixtral - Ultra rápido)")
-    print(f"  {C_CINZA}3){C_RESET} Codex (login da conta ChatGPT; cota Free incluída)")
-
-    provedor = ""
     while True:
-        op = input(f"\n{C_LARANJA}>{C_RESET} Opção (1 a 3): ")
-        if op == '1': provedor = "gemini"; break
-        if op == '2': provedor = "groq"; break
-        if op == '3': provedor = "openai"; break
+        print(f"\n{C_LARANJA}●{C_RESET} {C_BOLD}Escolha o motor de Inteligência Artificial{C_RESET}")
+        print(f"  {C_CINZA}1){C_RESET} Gemini (Google)")
+        print(f"  {C_CINZA}2){C_RESET} Groq (Llama, Mixtral - Ultra rápido)")
+        print(f"  {C_CINZA}3){C_RESET} Codex (login da conta ChatGPT)")
+        print(f"  {C_CINZA}4){C_RESET} NVIDIA (API Key)")
 
-    if provedor == "openai":
+        provedor = ""
+        while True:
+            op = _entrada_setup(f"\n{C_LARANJA}>{C_RESET} Opção (1 a 4): ").strip()
+            if op == '1': provedor = "gemini"; break
+            if op == '2': provedor = "groq"; break
+            if op == '3': provedor = "openai"; break
+            if op == '4': provedor = "nvidia"; break
+
+        if provedor != "openai":
+            break
         try:
             conta, MODELOS_OPENAI_DISPONIVEIS = _conectar_codex()
             api_key = "codex_app_server"
         except codex_engine.CodexEngineError as erro:
             console.print(f"\n[{VERMELHO}]Não foi possível conectar ao Codex: {escape(str(erro))}[/]")
-            input(f"{C_CINZA}Pressione ENTER para voltar ao menu de provedores...{C_RESET}")
-            return setup_ia(config, mudar_agora=True)
+            _entrada_setup(f"{C_CINZA}Pressione ENTER para voltar ao menu de provedores...{C_RESET}")
+            mudar_agora = True
+            continue
         print(f"{C_VERDE}✔{C_RESET} Codex conectado à conta ChatGPT ({conta.get('planType') or 'plano ativo'}).")
         print(f"  {C_CINZA}O uso respeita a cota do seu plano; nenhuma API key é necessária.{C_RESET}")
+        if not MODELOS_OPENAI_DISPONIVEIS:
+            console.print(f"\n[{VERMELHO}]A conta ChatGPT não retornou modelos disponíveis.[/]")
+            _entrada_setup(f"{C_CINZA}Pressione ENTER para voltar ao menu de provedores...{C_RESET}")
+            mudar_agora = True
+            continue
         slugs_codex = {item["slug"] for item in MODELOS_OPENAI_DISPONIVEIS}
         if not mudar_agora and p_salvo == "openai" and m_salvo in slugs_codex:
             print(f"{C_VERDE}✔{C_RESET} Usando o modelo Codex salvo ({m_salvo}).")
             return "openai", api_key, m_salvo
-    else:
+        break
+
+    if provedor != "openai":
         chave_salva = config.get(f"{provedor}_key", "")
         origem = (config.get("_origem") or {}).get(provedor)
         if chave_salva and not mudar_agora:
@@ -475,12 +1275,16 @@ def setup_ia(config, mudar_agora=False):
             print()
             api_key = ler_chave(f"Cole sua API Key da {provedor.capitalize()} (não aparece na tela)")
 
-        if api_key != chave_salva or origem != "cofre":
+        if provedor == "nvidia":
+            from nvidia_auth import normalizar_chave_nvidia
+            api_key = normalizar_chave_nvidia(api_key)
+
+        if provedor != "nvidia" and (api_key != chave_salva or origem != "cofre"):
             if guardar_chave(config, provedor, api_key):
                 print(f"{C_VERDE}✔{C_RESET} Chave {provedor.capitalize()} salva com criptografia ({cofre.mascarar(api_key)})")
         registrar_segredo(api_key)
 
-    if (not mudar_agora and provedor == p_salvo and
+    if (not mudar_agora and provedor == p_salvo and provedor != "nvidia" and
             _modelo_compativel_com_provedor(provedor, m_salvo) and
             (provedor != "openai" or m_salvo in {item["slug"] for item in MODELOS_OPENAI_DISPONIVEIS})):
         modelo = m_salvo
@@ -498,12 +1302,15 @@ def setup_ia(config, mudar_agora=False):
         print(f"  {C_CINZA}3){C_RESET} gemini-3.6-flash")
         print(f"  {C_CINZA}4){C_RESET} gemini-4-argon")
         print(f"  {C_CINZA}5){C_RESET} Digitar outro nome")
-        op = input(f"{C_LARANJA}>{C_RESET} Opção: ")
-        if op == '1': modelo = "gemini-3.8-flash"
-        elif op == '2': modelo = "gemini-3.5-flash-lite"
-        elif op == '3': modelo = "gemini-3.6-flash"
-        elif op == '4': modelo = "gemini-4-argon"
-        else: modelo = input(f"{C_LARANJA}>{C_RESET} Nome do modelo: ").strip()
+        while not modelo:
+            op = _entrada_setup(f"{C_LARANJA}>{C_RESET} Opção: ").strip()
+            if op == '1': modelo = "gemini-3.8-flash"
+            elif op == '2': modelo = "gemini-3.5-flash-lite"
+            elif op == '3': modelo = "gemini-3.6-flash"
+            elif op == '4': modelo = "gemini-4-argon"
+            else: modelo = _entrada_setup(f"{C_LARANJA}>{C_RESET} Nome do modelo: ").strip()
+            if not modelo:
+                print(f"  {C_CINZA}⎿  O nome do modelo não pode ficar vazio.{C_RESET}")
 
     elif provedor == "groq":
         print(f"  {C_CINZA}1){C_RESET} llama-3.3-70b-versatile (Recomendado)")
@@ -512,22 +1319,76 @@ def setup_ia(config, mudar_agora=False):
         print(f"  {C_CINZA}4){C_RESET} gemma2-9b-it")
         print(f"  {C_CINZA}5){C_RESET} openai/gpt-oss-120b")
         print(f"  {C_CINZA}6){C_RESET} Digitar outro nome")
-        op = input(f"{C_LARANJA}>{C_RESET} Opção: ")
-        if op == '1': modelo = "llama-3.3-70b-versatile"
-        elif op == '2': modelo = "llama3-8b-8192"
-        elif op == '3': modelo = "mixtral-8x7b-32768"
-        elif op == '4': modelo = "gemma2-9b-it"
-        elif op == '5': modelo = "openai/gpt-oss-120b"
-        else: modelo = input(f"{C_LARANJA}>{C_RESET} Nome do modelo: ").strip()
+        while not modelo:
+            op = _entrada_setup(f"{C_LARANJA}>{C_RESET} Opção: ").strip()
+            if op == '1': modelo = "llama-3.3-70b-versatile"
+            elif op == '2': modelo = "llama3-8b-8192"
+            elif op == '3': modelo = "mixtral-8x7b-32768"
+            elif op == '4': modelo = "gemma2-9b-it"
+            elif op == '5': modelo = "openai/gpt-oss-120b"
+            else: modelo = _entrada_setup(f"{C_LARANJA}>{C_RESET} Nome do modelo: ").strip()
+            if not modelo:
+                print(f"  {C_CINZA}⎿  O nome do modelo não pode ficar vazio.{C_RESET}")
+
+    elif provedor == "nvidia":
+        from nvidia_auth import validar_chave_nvidia, obter_modelos_disponiveis
+        from nvidia_utils import NvidiaErro
+        valido, erro = validar_chave_nvidia(api_key)
+        if not valido:
+            raise RuntimeError(erro)
+        try:
+            modelos = _executar_coro_sync(lambda: obter_modelos_disponiveis(api_key))
+        except NvidiaErro as exc:
+            raise RuntimeError(f"Não foi possível autenticar/consultar a NVIDIA: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Não foi possível validar/listar os modelos NVIDIA: {redigir(str(exc))}"
+            ) from exc
+        if not modelos:
+            raise RuntimeError("A NVIDIA não retornou modelos acessíveis e compatíveis com Chat Completions para esta chave.")
+        # Só substitui a credencial anterior depois que a chave nova provou acesso
+        # ao catálogo (GET /v1/models autenticado) e a pelo menos um endpoint chat compatível.
+        if api_key != chave_salva or origem != "cofre":
+            if guardar_chave(config, "nvidia", api_key):
+                print(f"{C_VERDE}✔{C_RESET} Chave NVIDIA autenticada pela API e salva no cofre ({cofre.mascarar(api_key)})")
+        config["nvidia_modelos_disponiveis"] = list(modelos)
+        modelo_salvo = config.get("nvidia_modelo_selecionado") or config.get("modelo_atual")
+        if not mudar_agora and modelo_salvo in modelos:
+            modelo = modelo_salvo
+        elif len(modelos) == 1:
+            modelo = modelos[0]
+            print(f"\n{C_VERDE}✔{C_RESET} Único modelo NVIDIA disponível: {modelo}")
+        else:
+            # Prioriza um modelo geral maior quando nome/tamanho dão essa indicação;
+            # todos os itens exibidos foram retornados e validados pela API.
+            modelo_recomendado = selecionar_melhor_modelo_nvidia(modelos)
+            print(f"\n{C_LARANJA}●{C_RESET} Modelos NVIDIA validados para sua chave:")
+            for i, item in enumerate(modelos, 1):
+                sufixo = " (recomendado)" if item == modelo_recomendado else ""
+                print(f"  {i}) {item}{sufixo}")
+            if not mudar_agora and modelo_salvo in modelos:
+                modelo = modelo_salvo
+            else:
+                op = _entrada_setup(f"{C_LARANJA}>{C_RESET} Modelo (1 a {len(modelos)}, ENTER para recomendado): ").strip()
+                if not op:
+                    modelo = modelo_recomendado
+                else:
+                    try:
+                        indice = int(op) - 1
+                        modelo = modelos[indice] if 0 <= indice < len(modelos) else ""
+                    except ValueError:
+                        modelo = op if op in modelos else ""
+                if not modelo:
+                    raise RuntimeError("Seleção inválida; escolha um modelo listado pela API NVIDIA.")
+        config["nvidia_modelo_selecionado"] = modelo
+        print(f"\n{C_VERDE}✔{C_RESET} Modelo NVIDIA selecionado: {modelo}")
 
     elif provedor == "openai":
         print(f"  {C_CINZA}Modelos Codex disponíveis na sua conta:{C_RESET}")
         for indice, item in enumerate(MODELOS_OPENAI_DISPONIVEIS[:30], 1):
             recomendacao = " (padrão)" if indice == 1 else ""
             print(f"  {C_CINZA}{indice}){C_RESET} {item['display_name']} [{item['slug']}]{recomendacao}")
-        if not MODELOS_OPENAI_DISPONIVEIS:
-            raise RuntimeError("A conta ChatGPT não retornou modelos disponíveis.")
-        op = input(f"{C_LARANJA}>{C_RESET} Modelo (1 a {min(len(MODELOS_OPENAI_DISPONIVEIS), 30)}): ").strip()
+        op = _entrada_setup(f"{C_LARANJA}>{C_RESET} Modelo (1 a {min(len(MODELOS_OPENAI_DISPONIVEIS), 30)}): ").strip()
         try:
             indice = int(op) - 1
             modelo = MODELOS_OPENAI_DISPONIVEIS[indice]["slug"] if 0 <= indice < min(len(MODELOS_OPENAI_DISPONIVEIS), 30) else ""
@@ -537,7 +1398,7 @@ def setup_ia(config, mudar_agora=False):
             modelo = MODELOS_OPENAI_DISPONIVEIS[0]["slug"]
             print(f"Modelo inválido; usando {modelo}.")
 
-    if provedor != "openai":
+    if provedor != "openai" and provedor != "nvidia":
         config[f"{provedor}_key"] = api_key
     config["provedor_atual"] = provedor
     config["modelo_atual"] = modelo
@@ -547,9 +1408,11 @@ def setup_ia(config, mudar_agora=False):
 
 
 def url_api(provedor):
-    return ("https://api.groq.com/openai/v1/chat/completions"
-            if provedor == "groq"
-            else "https://api.openai.com/v1/chat/completions")
+    if provedor == "groq":
+        return "https://api.groq.com/openai/v1/chat/completions"
+    if provedor == "nvidia":
+        return "https://integrate.api.nvidia.com/v1/chat/completions"
+    return "https://api.openai.com/v1/chat/completions"
 
 
 def _extrair_tempo_espera_429(erro_str, response_headers=None):
@@ -613,7 +1476,7 @@ def classificar_complexidade(texto):
     return "baixo"
 
 
-def perfil_auto(provedor, texto):
+def perfil_auto(provedor, texto, modelo_nvidia=""):
     """Escolhe modelo e esforço adequados dentro do provedor já configurado."""
     nivel = classificar_complexidade(texto)
     if provedor == "gemini":
@@ -624,6 +1487,8 @@ def perfil_auto(provedor, texto):
         if nivel == "alto":
             return nivel, "openai/gpt-oss-120b", "high"
         return nivel, "openai/gpt-oss-20b", "low" if nivel == "baixo" else "medium"
+    if provedor == "nvidia":
+        return nivel, modelo_nvidia, {"alto": "high", "medio": "medium", "baixo": "low"}[nivel]
     modelos = [item.get("slug", "") for item in MODELOS_OPENAI_DISPONIVEIS]
     preferencias = {
         "alto": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra"),
@@ -692,6 +1557,42 @@ def _tools_responses(tools):
     return declaracoes
 
 
+async def _ler_stream_http_async(requisicao, processar_linha):
+    """Lê resposta SSE de urllib em thread separada para não bloquear o loop asyncio."""
+    loop = asyncio.get_running_loop()
+    fila = asyncio.Queue()
+    cancelado = threading.Event()
+
+    def trabalhador():
+        try:
+            with urllib.request.urlopen(requisicao, timeout=120) as resposta:
+                for raw in resposta:
+                    if cancelado.is_set():
+                        break
+                    loop.call_soon_threadsafe(fila.put_nowait, ("line", raw))
+            loop.call_soon_threadsafe(fila.put_nowait, ("done", None))
+        except BaseException as exc:
+            loop.call_soon_threadsafe(fila.put_nowait, ("error", exc))
+
+    tarefa = asyncio.create_task(asyncio.to_thread(trabalhador))
+    try:
+        while True:
+            tipo_msg, valor = await fila.get()
+            if tipo_msg == "line":
+                if processar_linha(valor) is False:
+                    cancelado.set()
+                    break
+            elif tipo_msg == "error":
+                raise valor
+            else:
+                break
+    except BaseException:
+        cancelado.set()
+        raise
+    finally:
+        await asyncio.gather(tarefa, return_exceptions=True)
+
+
 async def chamar_openai_responses_stream(api_key, modelo, mensagens, tools=None,
                                          ao_pedaco=None, esforco="low"):
     """Usa Responses API para modelos OpenAI com raciocínio e chamadas de ferramentas."""
@@ -728,59 +1629,63 @@ async def chamar_openai_responses_stream(api_key, modelo, mensagens, tools=None,
         )
         texto = ""
         chamadas = {}
+
+        def processar_linha_responses(raw):
+            nonlocal texto
+            linha = raw.decode("utf-8", errors="replace").strip()
+            if not linha.startswith("data:"):
+                return True
+            dados = linha[5:].strip()
+            if dados == "[DONE]":
+                return False
+            try:
+                evento = json.loads(dados)
+            except json.JSONDecodeError:
+                return True
+            tipo = evento.get("type", "")
+            if tipo == "response.output_text.delta":
+                pedaco = evento.get("delta", "")
+                if pedaco:
+                    texto += pedaco
+                    if ao_pedaco:
+                        ao_pedaco(pedaco)
+            elif tipo in ("response.output_item.added", "response.output_item.done"):
+                item = evento.get("item") or {}
+                if item.get("type") == "function_call":
+                    call_id = item.get("call_id") or item.get("id")
+                    chamadas[call_id] = {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": item.get("arguments", "{}"),
+                        },
+                    }
+            elif tipo == "response.function_call_arguments.done":
+                item_id = evento.get("item_id")
+                for chamada in chamadas.values():
+                    if chamada.get("id") == evento.get("call_id") or chamada.get("id") == item_id:
+                        chamada["function"]["arguments"] = evento.get("arguments", "{}")
+            elif tipo in ("response.failed", "error"):
+                erro = evento.get("response", {}).get("error") or evento.get("error") or evento
+                raise RuntimeError(f"OpenAI Responses API: {erro}")
+            elif tipo == "response.completed":
+                resposta_final = evento.get("response") or {}
+                for item in resposta_final.get("output") or []:
+                    if item.get("type") == "function_call":
+                        call_id = item.get("call_id") or item.get("id")
+                        chamadas[call_id] = {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": item.get("name", ""),
+                                "arguments": item.get("arguments", "{}"),
+                            },
+                        }
+            return True
+
         try:
-            with urllib.request.urlopen(requisicao, timeout=120) as resposta:
-                for raw in resposta:
-                    linha = raw.decode("utf-8", errors="replace").strip()
-                    if not linha.startswith("data:"):
-                        continue
-                    dados = linha[5:].strip()
-                    if dados == "[DONE]":
-                        break
-                    try:
-                        evento = json.loads(dados)
-                    except json.JSONDecodeError:
-                        continue
-                    tipo = evento.get("type", "")
-                    if tipo == "response.output_text.delta":
-                        pedaco = evento.get("delta", "")
-                        if pedaco:
-                            texto += pedaco
-                            if ao_pedaco:
-                                ao_pedaco(pedaco)
-                    elif tipo in ("response.output_item.added", "response.output_item.done"):
-                        item = evento.get("item") or {}
-                        if item.get("type") == "function_call":
-                            call_id = item.get("call_id") or item.get("id")
-                            chamadas[call_id] = {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": item.get("name", ""),
-                                    "arguments": item.get("arguments", "{}"),
-                                },
-                            }
-                    elif tipo == "response.function_call_arguments.done":
-                        item_id = evento.get("item_id")
-                        for chamada in chamadas.values():
-                            if chamada.get("id") == evento.get("call_id") or chamada.get("id") == item_id:
-                                chamada["function"]["arguments"] = evento.get("arguments", "{}")
-                    elif tipo in ("response.failed", "error"):
-                        erro = evento.get("response", {}).get("error") or evento.get("error") or evento
-                        raise RuntimeError(f"OpenAI Responses API: {erro}")
-                    elif tipo == "response.completed":
-                        resposta_final = evento.get("response") or {}
-                        for item in resposta_final.get("output") or []:
-                            if item.get("type") == "function_call":
-                                call_id = item.get("call_id") or item.get("id")
-                                chamadas[call_id] = {
-                                    "id": call_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": item.get("name", ""),
-                                        "arguments": item.get("arguments", "{}"),
-                                    },
-                                }
+            await _ler_stream_http_async(requisicao, processar_linha_responses)
             return texto, list(chamadas.values())
         except urllib.error.HTTPError as erro:
             corpo = erro.read().decode("utf-8", errors="replace")
@@ -798,6 +1703,7 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
     """Chama a API OpenAI-compatível (Groq/OpenAI) com streaming real, retry inteligente para HTTP 429 e backoff exponencial."""
     max_tentativas = 5
     delay_base = 3.0
+    fallback_nvidia_tentado = False
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -813,7 +1719,10 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
 
     # Aplica reasoning_effort apenas a modelos raciocinadores compatíveis da OpenAI (ex: o1, o3)
     if provedor == "openai" and any(r in modelo.lower() for r in ["o1", "o3"]):
-        mapeamento_esforco = {"baixo": "low", "medio": "medium", "alto": "high"}
+        mapeamento_esforco = {
+            "baixo": "low", "medio": "medium", "alto": "high",
+            "low": "low", "medium": "medium", "high": "high",
+        }
         payload["reasoning_effort"] = mapeamento_esforco.get(esforco, "medium")
 
     if provedor == "groq" and modelo in (
@@ -840,48 +1749,50 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
             texto = ""
             tool_calls = {}
 
-            with urllib.request.urlopen(req, timeout=120) as response:
-                for raw in response:
-                    linha = raw.decode('utf-8', errors='replace').strip()
-                    if not linha.startswith("data:"):
-                        continue
-                    dados = linha[5:].strip()
-                    if dados == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(dados)
-                    except json.JSONDecodeError:
-                        continue
+            def processar_linha_chat(raw):
+                nonlocal texto
+                linha = raw.decode('utf-8', errors='replace').strip()
+                if not linha.startswith("data:"):
+                    return True
+                dados = linha[5:].strip()
+                if dados == "[DONE]":
+                    return False
+                try:
+                    chunk = json.loads(dados)
+                except json.JSONDecodeError:
+                    return True
 
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    return True
 
-                    delta = choices[0].get("delta") or {}
-                    pedaco = delta.get("content")
-                    if pedaco:
-                        texto += pedaco
-                        if ao_pedaco:
-                            ao_pedaco(pedaco)
+                delta = choices[0].get("delta") or {}
+                pedaco = delta.get("content")
+                if pedaco:
+                    texto += pedaco
+                    if ao_pedaco:
+                        ao_pedaco(pedaco)
 
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        slot = tool_calls.setdefault(idx, {
-                            "id": "", "type": "function",
-                            "function": {"name": "", "arguments": ""}
-                        })
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    slot = tool_calls.setdefault(idx, {
+                        "id": "", "type": "function",
+                        "function": {"name": "", "arguments": ""}
+                    })
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+                return True
 
-            return texto, [tool_calls[k] for k in sorted(tool_calls)]
+            await _ler_stream_http_async(req, processar_linha_chat)
+            return texto, [tool_calls[k] for k in sorted(tool_calls)], modelo
 
         except urllib.error.HTTPError as he:
-            corpo = he.read().decode('utf-8', errors='replace')
+            corpo = redigir(he.read().decode('utf-8', errors='replace'))
             if he.code == 429:
                 tempo = _extrair_tempo_espera_429(corpo, he.headers)
                 if tempo is None:
@@ -898,8 +1809,45 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
                     continue
                 else:
                     raise Exception(f"Rate Limit persistente (HTTP 429) após {max_tentativas} tentativas. Detalhes: {corpo}")
+            elif he.code in (401, 403):
+                raise Exception(
+                    f"Falha de autenticação em {provedor.upper()} (HTTP {he.code}). "
+                    f"Verifique sua API Key com /chaves trocar {provedor}."
+                )
+            elif provedor == "nvidia" and he.code in (404, 410) and not fallback_nvidia_tentado:
+                fallback_nvidia_tentado = True
+                try:
+                    from nvidia_auth import obter_modelos_disponiveis
+                    modelos_validos = await obter_modelos_disponiveis(api_key)
+                    substituto = next((item for item in modelos_validos if item != modelo), "")
+                except Exception:
+                    substituto = ""
+                if substituto and tentativa < max_tentativas:
+                    modelo = substituto
+                    payload["model"] = substituto
+                    try:
+                        cfg = carregar_config()
+                        cfg["nvidia_modelo_selecionado"] = substituto
+                        cfg["modelo_atual"] = substituto
+                        cfg["nvidia_modelos_disponiveis"] = modelos_validos
+                        salvar_config(cfg)
+                    except Exception:
+                        pass
+                    msg_sistema(f"O modelo NVIDIA anterior não está mais disponível. Lista atualizada; tentando {substituto}.")
+                    continue
+                raise Exception(f"Modelo NVIDIA indisponível (HTTP {he.code}) e não há outro modelo validado.")
+            elif he.code == 404:
+                raise Exception(
+                    f"Modelo ou endpoint não encontrado em {provedor.upper()} (HTTP 404) para '{modelo}'."
+                )
             else:
-                raise Exception(f"Erro HTTP {he.code}: {corpo}")
+                raise Exception(f"Erro HTTP {he.code} em {provedor.upper()}: {corpo}")
+
+        except urllib.error.URLError as ue:
+            raise Exception(f"Falha de conexão com {provedor.upper()}: {ue.reason}") from ue
+
+        except TimeoutError as te:
+            raise Exception(f"Tempo esgotado ao aguardar resposta de {provedor.upper()}.") from te
 
         except Exception as ex:
             if tentativa < max_tentativas and "429" in str(ex):
@@ -911,6 +1859,327 @@ async def chamar_api_stream_com_retry(provedor, api_key, modelo, mensagens, tool
 
 
 # ── Gerenciador de Input (prompt_toolkit + fallback) ───────────────────────────
+def _contar_linhas_colagem(texto):
+    if not texto:
+        return 0
+    return texto.count("\n") + 1
+
+
+def _formatar_indicador_colagem(linhas):
+    return f"[Pasted ~{linhas} lines]"
+
+
+class EstadoColagensMultilinha:
+    """Acompanha colagens multilinha sem alterar o texto real do buffer.
+
+    As regiões guardam apenas os intervalos [inicio, fim) no texto do buffer.
+    O conteúdo colado permanece integralmente no buffer; o indicador resumido
+    é aplicado somente na hora de renderizar a tela.
+    """
+
+    def __init__(self):
+        self.regioes = []
+        self._texto_anterior = ""
+        self._proximo_id = 1
+
+    def anexar_buffer(self, buffer):
+        self._texto_anterior = buffer.text
+        buffer.on_text_changed += self.ao_mudar_texto
+
+    def sincronizar(self, texto):
+        if texto != self._texto_anterior:
+            self._atualizar_regioes(self._texto_anterior, texto)
+            self._texto_anterior = texto
+
+    def ao_mudar_texto(self, buffer):
+        self.sincronizar(buffer.text)
+
+    def _atualizar_regioes(self, antigo, novo):
+        """Reposiciona as regiões após qualquer edição no buffer."""
+        n_antigo, n_novo = len(antigo), len(novo)
+        prefixo = 0
+        limite = min(n_antigo, n_novo)
+        while prefixo < limite and antigo[prefixo] == novo[prefixo]:
+            prefixo += 1
+
+        sufixo = 0
+        while (
+            sufixo < limite - prefixo
+            and antigo[n_antigo - 1 - sufixo] == novo[n_novo - 1 - sufixo]
+        ):
+            sufixo += 1
+
+        inicio_removido = prefixo
+        fim_removido = n_antigo - sufixo
+        inserido = (n_novo - sufixo) - prefixo
+        deslocamento = n_novo - n_antigo
+        regioes_atualizadas = []
+
+        for regiao in self.regioes:
+            inicio = regiao["inicio"]
+            fim = regiao["fim"]
+            if not (0 <= inicio < fim <= n_antigo):
+                continue
+
+            if fim_removido <= inicio:
+                # A edição aconteceu antes da colagem (inclusive ao digitar
+                # imediatamente antes dela): a região desloca junto.
+                novo_inicio = inicio + deslocamento
+                novo_fim = fim + deslocamento
+            elif inicio_removido >= fim:
+                # A edição aconteceu depois da colagem (inclusive ao continuar
+                # digitando no fim): a região não muda.
+                novo_inicio = inicio
+                novo_fim = fim
+            else:
+                # A edição tocou a região: ajusta os limites para preservar o
+                # trecho restante (edições dentro da colagem continuam ocultas).
+                def mapear_inicio(posicao):
+                    if posicao <= inicio_removido:
+                        return posicao
+                    if posicao >= fim_removido:
+                        return posicao + deslocamento
+                    return inicio_removido
+
+                def mapear_fim(posicao):
+                    if posicao <= inicio_removido:
+                        return posicao
+                    if posicao >= fim_removido:
+                        return posicao + deslocamento
+                    return inicio_removido + inserido
+
+                novo_inicio = mapear_inicio(inicio)
+                novo_fim = mapear_fim(fim)
+
+            # Se uma edição reduziu a colagem a uma única linha, ela deixa de
+            # ser multilinha e volta a ser exibida normalmente.
+            if (
+                0 <= novo_inicio < novo_fim <= n_novo
+                and "\n" in novo[novo_inicio:novo_fim]
+            ):
+                regiao_atualizada = dict(regiao)
+                regiao_atualizada["inicio"] = novo_inicio
+                regiao_atualizada["fim"] = novo_fim
+                regioes_atualizadas.append(regiao_atualizada)
+
+        self.regioes = regioes_atualizadas
+
+    def registrar(self, inicio, fim, texto):
+        """Registra uma colagem multilinha recém-inserida no buffer."""
+        self.sincronizar(texto)
+        if not (0 <= inicio < fim <= len(texto)):
+            return False
+        if "\n" not in texto[inicio:fim]:
+            return False
+
+        # Evita regiões sobrepostas caso uma colagem seja feita dentro de outra.
+        self.regioes = [
+            regiao for regiao in self.regioes
+            if regiao["fim"] <= inicio or regiao["inicio"] >= fim
+        ]
+        self.regioes.append({
+            "id": self._proximo_id,
+            "inicio": inicio,
+            "fim": fim,
+        })
+        self._proximo_id += 1
+        self.regioes.sort(key=lambda regiao: regiao["inicio"])
+        return True
+
+    def limpar(self):
+        self.regioes = []
+
+    def montar_display(self, texto, cursor):
+        """Monta o texto visível com indicadores no lugar das colagens."""
+        regioes_validas = []
+        ultimo_fim = 0
+        for regiao in sorted(self.regioes, key=lambda item: item["inicio"]):
+            inicio = regiao["inicio"]
+            fim = regiao["fim"]
+            if inicio < ultimo_fim or fim > len(texto) or inicio >= fim:
+                continue
+            if "\n" not in texto[inicio:fim]:
+                continue
+            regioes_validas.append((inicio, fim))
+            ultimo_fim = fim
+
+        if not regioes_validas:
+            return texto, cursor, []
+
+        partes = []
+        spans = []
+        posicao_texto = 0
+        tamanho_display = 0
+        for inicio, fim in regioes_validas:
+            trecho_antes = texto[posicao_texto:inicio]
+            partes.append(trecho_antes)
+            tamanho_display += len(trecho_antes)
+
+            linhas = _contar_linhas_colagem(texto[inicio:fim])
+            indicador = _formatar_indicador_colagem(linhas)
+            display_inicio = tamanho_display
+            partes.append(indicador)
+            tamanho_display += len(indicador)
+            spans.append((
+                inicio, fim, display_inicio, tamanho_display, len(indicador)
+            ))
+            posicao_texto = fim
+
+        partes.append(texto[posicao_texto:])
+        texto_display = "".join(partes)
+
+        deslocamento = 0
+        cursor_display = cursor
+        for inicio, fim, _display_inicio, display_fim, tamanho_indicador in spans:
+            if cursor < inicio:
+                cursor_display = cursor - deslocamento
+                break
+            if cursor == inicio:
+                cursor_display = inicio - deslocamento
+                break
+            if cursor <= fim:
+                # Dentro da colagem oculta o cursor fica no fim do indicador.
+                cursor_display = display_fim
+                break
+            deslocamento += (fim - inicio) - tamanho_indicador
+        else:
+            cursor_display = cursor - deslocamento
+
+        return texto_display, cursor_display, spans
+
+    @staticmethod
+    def mapear_indice_para_display(indice, spans):
+        deslocamento = 0
+        for inicio, fim, _display_inicio, display_fim, tamanho_indicador in spans:
+            if indice < inicio:
+                return indice - deslocamento
+            if indice <= fim:
+                return display_fim
+            deslocamento += (fim - inicio) - tamanho_indicador
+        return indice - deslocamento
+
+
+if PROMPT_TOOLKIT_DISPONIVEL:
+    class BufferControlColagemMultilinha(BufferControl):
+        """BufferControl que renderiza colagens longas como indicador resumido."""
+
+        estado_colagem = None
+
+        def create_content(self, width, height, preview_search=False):
+            estado = self.estado_colagem
+            if estado is None or not estado.regioes or preview_search:
+                return super().create_content(width, height, preview_search)
+
+            search_control = self.search_buffer_control
+            if search_control is not None and search_control.buffer.text:
+                # Durante a busca/histórico mantém o comportamento padrão.
+                return super().create_content(width, height, preview_search)
+
+            buffer = self.buffer
+            buffer.load_history_if_not_yet_loaded()
+            texto_display, cursor_display, spans = estado.montar_display(
+                buffer.text, buffer.cursor_position
+            )
+            if not spans:
+                return super().create_content(width, height, preview_search)
+
+            document = Document(texto_display, cursor_display)
+            get_processed_line = self._create_get_processed_line_func(
+                document, width, height
+            )
+            self._last_get_processed_line = get_processed_line
+
+            def translate_rowcol(row, col):
+                return Point(
+                    x=get_processed_line(row).source_to_display(col),
+                    y=row,
+                )
+
+            def get_line(indice):
+                return get_processed_line(indice).fragments + [("", " ")]
+
+            content = UIContent(
+                get_line=get_line,
+                line_count=document.line_count,
+                cursor_position=translate_rowcol(
+                    document.cursor_position_row, document.cursor_position_col
+                ),
+            )
+
+            if get_app().layout.current_control == self:
+                menu_position = self.menu_position() if self.menu_position else None
+                if menu_position is not None:
+                    indice_display = estado.mapear_indice_para_display(
+                        menu_position, spans
+                    )
+                    menu_row, menu_col = document.translate_index_to_position(
+                        indice_display
+                    )
+                    content.menu_position = translate_rowcol(menu_row, menu_col)
+                elif buffer.complete_state:
+                    cursor_original = min(
+                        buffer.cursor_position,
+                        buffer.complete_state.original_document.cursor_position,
+                    )
+                    indice_display = estado.mapear_indice_para_display(
+                        cursor_original, spans
+                    )
+                    menu_row, menu_col = document.translate_index_to_position(
+                        indice_display
+                    )
+                    content.menu_position = translate_rowcol(menu_row, menu_col)
+                else:
+                    content.menu_position = None
+
+            return content
+
+
+    def _criar_key_bindings_colagem(estado_colagem):
+        """Cria o atalho de bracketed paste que detecta colagens multilinha."""
+        key_bindings = KeyBindings()
+
+        @key_bindings.add(Keys.BracketedPaste)
+        def _colar(event):
+            buffer = event.current_buffer
+            dados = event.data or ""
+            # Normaliza apenas quebras de linha, como faz o prompt_toolkit.
+            dados = dados.replace("\r\n", "\n").replace("\r", "\n")
+            if not dados:
+                return
+
+            estado_colagem.sincronizar(buffer.text)
+            inicio = buffer.cursor_position
+            multilinha = "\n" in dados
+
+            if multilinha:
+                # fire_event=False evita disparar autocompletar durante a colagem.
+                # O on_text_changed do buffer continua sendo notificado.
+                buffer.insert_text(dados, fire_event=False)
+                estado_colagem.registrar(inicio, inicio + len(dados), buffer.text)
+                event.app.invalidate()
+            else:
+                buffer.insert_text(dados)
+
+        return key_bindings
+
+
+    def _instalar_suporte_colagem(sessao_prompt, estado_colagem):
+        """Substitui o BufferControl da sessão pela versão com indicador resumido."""
+        for janela in sessao_prompt.layout.find_all_windows():
+            controle = getattr(janela, "content", None)
+            if (
+                isinstance(controle, BufferControl)
+                and controle.buffer is sessao_prompt.default_buffer
+            ):
+                controle.__class__ = BufferControlColagemMultilinha
+                controle.estado_colagem = estado_colagem
+                estado_colagem.anexar_buffer(sessao_prompt.default_buffer)
+                sessao_prompt._tux_estado_colagens = estado_colagem
+                return True
+        sessao_prompt._tux_estado_colagens = None
+        return False
+
+
 def criar_sessao_prompt():
     """Cria uma sessão do prompt_toolkit com autocompletar e histórico em arquivo."""
     if not PROMPT_TOOLKIT_DISPONIVEL:
@@ -928,8 +2197,82 @@ def criar_sessao_prompt():
     except OSError:
         pass
 
+    def _sanitizar_arquivo_historico(caminho):
+        try:
+            with open(caminho, "r", encoding="utf-8", errors="replace") as arquivo:
+                linhas = arquivo.readlines()
+        except OSError:
+            return
+
+        # O FileHistory grava cada entrada como cabeçalho "# ..." seguido de
+        # linhas "+conteúdo". Avalia a entrada inteira para remover também
+        # segredos multilinha (por exemplo, chaves privadas).
+        def entrada_tem_segredo(linhas_conteudo):
+            texto = "".join(linha[1:] for linha in linhas_conteudo)
+            return contem_chave(texto)
+
+        mantidas = []
+        cabecalho = []
+        conteudo = []
+        alterado = False
+
+        def fechar_entrada():
+            nonlocal alterado
+            if not conteudo:
+                mantidas.extend(cabecalho)
+            elif entrada_tem_segredo(conteudo):
+                alterado = True
+            else:
+                mantidas.extend(cabecalho)
+                mantidas.extend(conteudo)
+            cabecalho.clear()
+            conteudo.clear()
+
+        for linha in linhas:
+            if linha.startswith("+"):
+                conteudo.append(linha)
+            else:
+                if cabecalho or conteudo:
+                    fechar_entrada()
+                cabecalho.append(linha)
+        if cabecalho or conteudo:
+            fechar_entrada()
+
+        if not alterado:
+            return
+        tmp = f"{caminho}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as arquivo:
+                arquivo.writelines(mantidas)
+            os.replace(tmp, caminho)
+            os.chmod(caminho, 0o600)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    _sanitizar_arquivo_historico(arquivo_hist)
+
+    class _FileHistorySemSegredos(FileHistory):
+        def load_history_strings(self):
+            for item in super().load_history_strings():
+                if not contem_chave(item):
+                    yield item
+
+        def append_string(self, string):
+            if contem_chave(string):
+                return
+            super().append_string(string)
+
+        def store_string(self, string):
+            if contem_chave(string):
+                return
+            super().store_string(string)
+
     try:
-        historico = FileHistory(arquivo_hist)
+        historico = _FileHistorySemSegredos(arquivo_hist)
     except Exception:
         historico = InMemoryHistory()
 
@@ -941,12 +2284,17 @@ def criar_sessao_prompt():
         'bottom-toolbar': '#909090 bg:#181818',
     })
 
-    return PromptSession(
+    estado_colagem = EstadoColagensMultilinha()
+    sessao = PromptSession(
         history=historico,
         completer=autocompletar,
         style=estilo,
-        enable_history_search=True
+        enable_history_search=True,
+        key_bindings=_criar_key_bindings_colagem(estado_colagem),
     )
+    _instalar_suporte_colagem(sessao, estado_colagem)
+    sessao._tux_ultima_entrada_colada = False
+    return sessao
 
 
 async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo=""):
@@ -958,6 +2306,13 @@ async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo
     esforco_str = sessao_obj.esforco_raciocinio.upper() if sessao_obj else "AUTO"
 
     if PROMPT_TOOLKIT_DISPONIVEL and sessao_prompt:
+        estado_colagem = getattr(sessao_prompt, "_tux_estado_colagens", None)
+        if estado_colagem is not None:
+            try:
+                estado_colagem.sincronizar(sessao_prompt.default_buffer.text)
+            except Exception:
+                pass
+        sessao_prompt._tux_ultima_entrada_colada = False
         try:
             toolbar_html = (
                 f" <b>TuxAssist v{VERSAO}</b> | "
@@ -978,9 +2333,12 @@ async def pedir_entrada(sessao_prompt=None, sessao_obj=None, provedor="", modelo
                 bottom_toolbar=HTML(toolbar_html),
                 multiline=False,
             )
+            if estado_colagem is not None:
+                sessao_prompt._tux_ultima_entrada_colada = bool(estado_colagem.regioes)
             print(f"{C_CINZA}╰{'─' * interno}╯{C_RESET}")
             return texto
         except (KeyboardInterrupt, EOFError):
+            sessao_prompt._tux_ultima_entrada_colada = False
             raise
 
     # Fallback standard caso prompt_toolkit não esteja instalado
@@ -1041,7 +2399,7 @@ def mostrar_ferramenta(nome, args):
 
 
 def mostrar_resultado(texto, max_linhas=4):
-    bruto = (texto or "").strip()
+    bruto = redigir((texto or "").strip())
     linhas = bruto.splitlines() or ["(sem saída)"]
     erro = bruto.startswith(("Erro", "Falha", "O usuário negou"))
     cor = VERMELHO if erro else CINZA
@@ -1206,14 +2564,28 @@ INSTRUCOES = (
     "3a. ARQUIVOS COM SEGREDOS: O marcador [SEGREDO REDIGIDO] indica que somente o valor sensível foi ocultado intencionalmente. "
     "A estrutura e o restante do código foram preservados; analise sintaxe, lógica, imports e configuração normalmente. "
     "Nunca peça que o usuário revele o valor nem invente o conteúdo oculto. Se o marcador aparecer na resposta, examine o restante recebido.\n"
-    "3b. DIAGNÓSTICO VISUAL DE CÓDIGO: Ao analisar código, apresente cada achado em um bloco próprio, usando exatamente um cabeçalho por item: "
-    "🔴 ERRO CONFIRMADO — caminho/arquivo:linha; 🟡 PONTO DE ATENÇÃO — caminho/arquivo:linha; "
-    "🔵 INFORMAÇÃO TÉCNICA — caminho/arquivo; 🔹 DEPENDÊNCIA EXTERNA — caminho/arquivo; "
-    "⚪ INFORMAÇÃO INSUFICIENTE — motivo; 🟢 VERIFICADO — caminho/arquivo:linha. "
-    "Em cada bloco inclua Tipo, Trecho, Explicação, Impacto e Solução sugerida/Recomendação. Use trecho literal curto. "
-    "Só marque erro confirmado com evidência concreta; procure definições em módulos relacionados antes de declarar função/variável ausente. "
-    "Se não puder verificar, marque informação insuficiente ou dependência externa. Só use verde depois de executar a verificação e dizer qual foi. Não altere arquivos por avisos sem autorização.\n"
-    "4. EXECUÇÃO DIRETA: Para rodar comandos, compilar ou testar, NUNCA diga para o usuário digitar. USE 'executar_comando' diretamente.\n"
+    "3b. APRESENTAÇÃO DE ANÁLISES: Entregue um único relatório Markdown natural, sem cartões repetitivos nem um bloco separado para cada achado. "
+    "Use as seções: Resultado da análise, Projeto analisado, Resumo, Problemas encontrados (lista numerada; em cada item informe arquivo/linha, impacto e correção recomendada), "
+    "Melhorias recomendadas, Testes e verificações e Conclusão. Inclua somente detalhes úteis e evidências curtas quando necessárias. "
+    "Se não houver problemas, diga isso claramente. Diferencie problemas confirmados, hipóteses e sugestões; não classifique estilo como erro de execução. Não altere arquivos sem autorização.\n"
+    "3c. EVIDÊNCIAS E VERACIDADE: Nunca invente arquivos, caminhos, linhas, funções, classes, dependências, comandos, saídas ou erros. "
+    "Resultados de ferramentas de turnos anteriores são histórico, nunca evidência do pedido atual; reexecute as ferramentas necessárias e não misture projetos. "
+    "Se uma ferramenta falhar ou retornar erro/bloqueio, registre a falha, NÃO afirme que leu, listou ou explorou o alvo que falhou e interrompa conclusões dependentes até obter evidência válida. "
+    "Hipótese não é erro confirmado. Em análises/revisões, vincule cada achado à evidência disponível (arquivo e linha quando conhecidos), explique seu impacto e diferencie erro confirmado, possível problema, sugestão de melhoria ou item não verificável. "
+    "Não invente linhas e não repita rótulos de confiança ou método sem necessidade. "
+    "Sem evidência verificada, use 'Não foi possível verificar'.\n"
+    "3d. ESCOPO DA TAREFA: 'esta pasta' significa o CWD atual; 'este projeto' significa o PROJECT_ROOT ativo; 'a pasta X' significa exatamente X. "
+    "Nunca troque de projeto silenciosamente, não confunda o projeto anterior com o diretório atual e não analise projetos vizinhos/antigos por conta própria; "
+    "só trate múltiplos projetos se o pedido citar vários explicitamente. "
+    "Pedido de análise autoriza leitura/exploração, nunca modificação. Em análise de pasta, identifique o CWD, explore a estrutura, liste e leia os arquivos/imports/funções/classes/dependências relevantes e faça as verificações apropriadas, "
+    "sem perguntar ao usuário quais arquivos ler.\n"
+    "4. EXECUÇÃO DIRETA: Para rodar comandos, compilar ou testar, NUNCA diga para o usuário digitar. USE 'executar_comando', 'executar_compilacao' ou 'validar_projeto' diretamente.\n"
+    "4c. ROTEAMENTO: Trate instruções em linguagem natural como solicitações ao agente. Nunca copie o texto do usuário para executar_comando; Bash recebe somente um comando de terminal concreto e necessário. Para analisar arquivos/projetos, prefira ferramentas MCP de leitura/análise. O marcador explícito !comando é o caminho de shell direto do usuário. Chamadas Bash originadas pelo modelo só podem executar um runner de testes direto quando o pedido atual for de testes; não encadeie comandos.\n"
+    "4b. FERRAMENTAS DE ENGENHARIA MCP: Prefira as ferramentas especializadas quando aplicável: "
+    "'explorar_projeto' (árvore e linguagens), 'analisar_codigo' (AST, bugs e duplicações), 'navegar_codigo' (definições/referências), "
+    "'criar_backup_projeto' (backup ZIP antes de mudanças estruturais), 'escrever_codigo' (novos arquivos), "
+    "'modificar_codigo' (edições localizadas), 'corrigir_erros_codigo' (diagnóstico e correção), "
+    "'gerenciar_dependencias' (manifestos e pacotes), 'executar_compilacao' (build) e 'validar_projeto' (relatório final).\n"
     "4a. RAÍZES E PROJETO: Diferencie SESSION_HOME (destino de navegação, sem acesso geral a arquivos), CWD (base de caminhos relativos), PROJECT_ROOT e ALLOWED_ROOTS (limites de acesso a arquivos). "
     "Ao analisar um projeto, informe o CWD, identifique a raiz pelo contexto/marcadores e liste arquivos relacionados em subpastas autorizadas. "
     "Use caminhos relativos ao CWD; `..` é permitido somente quando o destino está dentro de uma ALLOWED_ROOT. Se um caminho for bloqueado, examine a raiz autorizada e normalize/recalcule o caminho antes de tentar novamente; não repita o mesmo caminho bloqueado.\n"
@@ -1300,10 +2672,15 @@ def pasta_pode_receber_autorizacao_temporaria(caminho, raizes=None):
 
 def configurar_raizes_caminho(raizes):
     global RAIZES_CAMINHO_AUTORIZADAS
-    RAIZES_CAMINHO_AUTORIZADAS = list(dict.fromkeys(
-        caminho for caminho in (os.path.realpath(os.path.expanduser(r)) for r in raizes)
-        if os.path.isdir(caminho) and caminho != TERMUX_HOME
-    ))
+    validas = []
+    for r in raizes or []:
+        try:
+            real = os.path.realpath(os.path.expanduser(str(r)))
+        except (OSError, TypeError, ValueError):
+            continue
+        if os.path.isdir(real) and _alvo_pode_ser_autorizado(real):
+            validas.append(real)
+    RAIZES_CAMINHO_AUTORIZADAS = list(dict.fromkeys(validas))
 
 
 def configurar_session_home(caminho):
@@ -1328,6 +2705,533 @@ def resolver_destino_cd(caminho, cwd=None):
     return os.path.realpath(valor if os.path.isabs(valor) else os.path.join(base, valor))
 
 
+def caminho_esta_dentro(caminho, raiz):
+    """Contenção por realpath: symlinks e .. são resolvidos antes da checagem."""
+    try:
+        real_raiz = os.path.realpath(os.path.expanduser(str(raiz)))
+        real_caminho = os.path.realpath(os.path.expanduser(str(caminho)))
+        return os.path.commonpath((real_raiz, real_caminho)) == real_raiz
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _realpath_seguro(caminho, cwd=None):
+    texto = str(caminho if caminho is not None else "")
+    if "\x00" in texto:
+        raise ValueError("Caminho inválido: contém byte nulo.")
+    if not texto.strip():
+        raise ValueError("Informe um caminho de pasta válido.")
+    try:
+        return resolver_destino_cd(texto, cwd)
+    except (OSError, TypeError, ValueError) as erro:
+        raise ValueError(f"Caminho inválido: {erro}") from erro
+
+
+_RAIZES_SISTEMA_PROIBIDAS = tuple(
+    os.path.realpath(p)
+    for p in ("/proc", "/sys", "/dev", "/system", "/vendor", "/apex", "/data/system", "/data/misc", "/data/adb")
+)
+_EXTENSOES_ARQUIVO_NOVO = {
+    ".py", ".pyw", ".txt", ".md", ".rst", ".json", ".jsonc", ".js", ".jsx", ".mjs",
+    ".cjs", ".ts", ".tsx", ".html", ".htm", ".css", ".scss", ".c", ".h", ".cc",
+    ".cpp", ".hpp", ".rs", ".go", ".java", ".kt", ".kts", ".sh", ".bash", ".zsh",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".sql", ".csv",
+    ".tsv", ".env", ".gitignore", ".lock", ".log", ".zip", ".tar", ".gz",
+}
+
+
+_COMPONENTES_PRIVADOS_PASTA = {
+    ".ssh", ".gnupg", ".aws", ".tuxassist", ".tuxassist_backups",
+    ".backup_original", ".android", ".git",
+}
+
+
+def _homes_termux_protegidas():
+    """Homes que nunca podem virar raiz autorizada; subpastas de projetos continuam válidas."""
+    candidatos = {os.path.realpath(os.path.expanduser(TERMUX_HOME))}
+    for extra in ("/data/data/com.termux/files/home", os.path.expanduser("~")):
+        try:
+            real = os.path.realpath(extra)
+        except (OSError, TypeError, ValueError):
+            continue
+        if os.path.isdir(real):
+            candidatos.add(real)
+    return candidatos
+
+
+def _caminho_sensivel_sistema(real):
+    if real == os.path.realpath(os.sep):
+        return True
+    if any(real == proibida or caminho_esta_dentro(real, proibida) for proibida in _RAIZES_SISTEMA_PROIBIDAS):
+        return True
+    if real.startswith("/data/data/"):
+        pacote = real[len("/data/data/"):].split("/", 1)[0]
+        if pacote and pacote != "com.termux":
+            return True
+    return False
+
+
+def _validar_pasta_para_autorizacao(caminho):
+    """Valida uma pasta antes de promovê-la a raiz autorizada da sessão/tarefa."""
+    texto = str(caminho if caminho is not None else "")
+    if not texto.strip() or "\x00" in texto:
+        raise ValueError("Caminho de pasta inválido.")
+    real = os.path.realpath(os.path.expanduser(texto))
+    if not os.path.isdir(real):
+        raise ValueError(f"A pasta '{caminho}' não existe ou não é um diretório.")
+    if not os.access(real, os.R_OK | os.X_OK):
+        raise PermissionError(f"Sem permissão para acessar a pasta: {real}")
+    if _caminho_sensivel_sistema(real):
+        raise PermissionError("A raiz do sistema, pastas de sistema ou dados de outros aplicativos não podem ser autorizadas.")
+    for home_real in _homes_termux_protegidas():
+        if real == home_real or caminho_esta_dentro(home_real, real):
+            raise PermissionError(
+                "TERMUX_HOME (e pastas ancestrais) é permitido somente para navegação; "
+                "não pode ser adicionado como raiz autorizada."
+            )
+    componentes = {parte.lower() for parte in os.path.normpath(real).split(os.sep) if parte}
+    if componentes & _COMPONENTES_PRIVADOS_PASTA:
+        raise PermissionError("Pastas de credenciais/privadas não podem ser autorizadas.")
+    return real
+
+
+def _alvo_pode_ser_autorizado(caminho):
+    try:
+        return bool(_validar_pasta_para_autorizacao(caminho))
+    except (OSError, ValueError, PermissionError):
+        return False
+
+
+def _normalizar_texto_intencao(texto):
+    bruto = str(texto or "").lower()
+    return "".join(
+        c for c in unicodedata.normalize("NFD", bruto) if unicodedata.category(c) != "Mn"
+    )
+
+
+def classificar_intencao_usuario(texto):
+    """Roteia pela intenção sem transformar prosa técnica em comando de shell."""
+    bruto = str(texto or '').strip()
+    normal = _normalizar_texto_intencao(bruto)
+    if bruto.startswith('!') and len(bruto) > 1:
+        return 'comando_explicito'
+    if re.fullmatch(r'(?:continue|continuar|prossiga|prosseguir|termine|terminar|retome|retomar)(?:\s+.*)?', normal):
+        return 'continuacao'
+    # Perguntas explicativas não viram autorizações de edição só por mencionarem um bug/arquivo.
+    if re.match(r'^(?:como|por que|porque|o que|qual|quais|explique|descreva)\b', normal):
+        return 'pergunta_tecnica'
+    intencoes = detectar_intencoes_usuario(bruto)
+    if 'exclusao' in intencoes or 'sobrescrita' in intencoes:
+        return 'alteracao_descritiva'
+    if 'escrita' in intencoes:
+        return 'correcao' if re.search(r'\b(?:corrig|corrija|consert|fix|bug)\w*', normal) else 'criacao_ou_edicao'
+    comando_teste_direto = bool(re.match(
+        r'^\s*(?:pytest(?:3)?|vitest|jest|python(?:3(?:\.\d+)?)?\s+-m\s+(?:pytest|unittest)|npm\s+(?:run\s+)?test|node\s+--test)\b', normal
+    ))
+    pedido_teste = bool(re.search(
+        r'\b(?:execute|executar|rode|rodar|roda|teste|testar|test|run|use|validar)\b[^?\n]{0,100}\b(?:teste|testes|testar|tests?|pytest|unittest|projeto|codigo)\b', normal
+    ))
+    if comando_teste_direto or pedido_teste:
+        return 'testes'
+    if _pedido_relacionado_a_arquivos(bruto):
+        return 'analise_arquivos'
+    if re.search(r'\b(?:como|por que|porque|pq|explique|o que|qual|quais|ajuda)\b', normal):
+        return 'pergunta_tecnica'
+    return 'conversa'
+
+
+def detectar_intencoes_usuario(texto):
+    """Classifica o pedido atual: leitura; escrita/exclusão/sobrescrita só quando explícitas."""
+    normal = _normalizar_texto_intencao(texto)
+    # A negação aceita formas conjugadas e remove somente a oração negada até
+    # a pontuação seguinte: "não modifique nenhum arquivo; execute os testes".
+    sem_negados = re.sub(
+        r"\b(?:nao|nunca|jamais|sem)\s+(?:(?:cri\w*|edit\w*|modifi\w*|modific\w*|apag\w*|"
+        r"exclu\w*|remov\w*|delet\w*|destru\w*|limp\w*|escrev\w*|alter\w*|"
+        r"mex\w*|sobrescrev\w*|substitu\w*|instal\w*|mov\w*|copi\w*)\b)[^.,;!?]*",
+        " ",
+        normal,
+    )
+    intencoes = {"leitura"}
+    if re.search(
+        r"\b(?:criar|crie|cria|criando|escrever|escreva|escreve|gravar|grave|salvar|salve|"
+        r"gerar|gere|gerando|adicionar|adicione|adiciona|inserir|insira|insere|"
+        r"modificar|modifique|modifica|editar|edite|edita|alterar|altere|altera|"
+        r"atualizar|atualize|atualiza|corrigir|corrija|corrige|consertar|conserte|"
+        r"implementar|implemente|implementa|refatorar|refatore|refatora|renomear|renomeie|"
+        r"mover|mova|copiar|copie|sobrescrever|sobrescreva|substituir|substitua|"
+        r"aplicar|aplique|arrumar|arrume|finalizar|finalize|preencher|preencha|"
+        r"instalar|instale|instala|restaurar|restaure|crie|save|write|edit|update|create)\b",
+        sem_negados,
+    ):
+        intencoes.add("escrita")
+    if re.search(
+        r"\b(?:sobrescrever|sobrescreva|sobrescreva|substituir|substitua|restaurar|restaure|"
+        r"overwrite|sobrescrita)\b",
+        sem_negados,
+    ):
+        intencoes.add("sobrescrita")
+    if re.search(
+        r"\b(?:apagar|apague|apaga|excluir|exclua|exclui|remover|remova|remove|"
+        r"deletar|delete|deleta|destruir|destrua|limpar|limpe|rm)\b",
+        sem_negados,
+    ):
+        intencoes.add("exclusao")
+        intencoes.add("escrita")
+    return intencoes
+
+
+def _pedido_relacionado_a_arquivos(texto):
+    """Reconhece pedidos que dependem de explorar/ler/escrever pastas ou código."""
+    normal = _normalizar_texto_intencao(texto)
+    return bool(re.search(
+        r"\b(?:analis\w*|leitura|ler|leia|liste|listar|explor\w*|pesquis\w*|procur\w*|"
+        r"revis\w*|audit\w*|diagnostic\w*|verific\w*|inspec\w*|examin\w*|estud\w*|"
+        r"codig\w*|arquivo\w*|pasta\w*|diretorio\w*|projeto\w*|repositorio\w*|"
+        r"criar|crie|escrever|escreva|gravar|salvar|editar|edite|modificar|modifique|"
+        r"corrig\w*|corrij\w*|refator\w*|implement\w*|apagar|excluir|remover|"
+        r"erro\w*|bug\w*|funcao\w*|classe\w*|import\w*|dependenc\w*|compil\w*|test\w*)\b",
+        normal,
+    ))
+
+
+def detectar_escopo_tarefa(texto, cwd=None, projeto=None, escopo_anterior=""):
+    """Resolve o escopo explícito do pedido sem trocar silenciosamente o projeto ativo.
+
+    Retorna (escopo_primario, escopos). "esta pasta" = CWD; "este projeto" =
+    projeto selecionado; "a pasta X" = X (múltiplos apenas se citados explicitamente).
+    """
+    base = os.path.realpath(cwd or os.getcwd())
+    normal = _normalizar_texto_intencao(texto)
+    projeto_real = ""
+    if projeto:
+        try:
+            candidato_projeto = os.path.realpath(os.path.expanduser(str(projeto)))
+            if os.path.isdir(candidato_projeto):
+                projeto_real = candidato_projeto
+        except (OSError, TypeError, ValueError):
+            projeto_real = ""
+
+    explicitos = []
+    for pasta in extrair_pastas_explicitas(texto, base):
+        real = os.path.realpath(pasta)
+        if real not in explicitos:
+            explicitos.append(real)
+
+    # "este projeto" / "projeto atual" aponta para o projeto selecionado, não para o CWD.
+    if re.search(
+        r"\b(?:este|esse|deste|desse|neste|nesse)\s+projeto\b|"
+        r"\bprojeto\s+(?:atual|selecionado|ativo|aberto)\b|"
+        r"\b(?:analis\w*|revis\w*|audit\w*|verific\w*|explor\w*|leia|ler|leitura)\s+"
+        r"(?:o\s+|do\s+|no\s+)?projeto\b",
+        normal,
+    ):
+        # Se a frase também citou uma pasta explícita, os caminhos citados mandam
+        # (exceto referências redundantes a "esta pasta"), sem misturar projetos.
+        if explicitos and not re.search(
+            r"\b(?:esta|essa|nesta|nessa|desta|dessa)\s+(?:pasta|diret[oó]rio|diretorio)\b", normal
+        ):
+            return explicitos[0], explicitos
+        alvo = projeto_real or detectar_raiz_projeto(base)
+        return alvo, [alvo] if alvo else []
+
+    if explicitos:
+        return explicitos[0], explicitos
+
+    if re.search(
+        r"\b(?:esta|essa|nesta|nessa|desta|dessa)\s+(?:pasta|diret(?:o|ó)rio)(?:\s+(?:atual|de trabalho))?\b|"
+        r"\b(?:pasta|diret(?:o|ó)rio)\s+(?:atual|de trabalho)\b|\baqui\b|\bnela\b",
+        normal,
+    ):
+        return base, [base]
+
+    if re.search(r"\b(?:continue|continuar|prossiga|prosseguir|termine|terminar)\b", normal):
+        anterior = str(escopo_anterior or "")
+        if anterior:
+            return anterior, [anterior]
+        return base, [base] if _pedido_relacionado_a_arquivos(texto) else []
+
+    if _pedido_relacionado_a_arquivos(texto):
+        return base, [base]
+    return "", []
+
+
+def _limpar_token_caminho(valor):
+    """Remove aspas e pontuação de frase sem destruir prefixos ./ ../ / ou ~."""
+    texto = str(valor or "").strip()
+    if not texto:
+        return ""
+    for _ in range(3):
+        anterior = texto
+        texto = texto.strip()
+        if len(texto) >= 2 and texto[0] in "\"'`" and texto[-1] == texto[0]:
+            texto = texto[1:-1].strip()
+        texto = texto.lstrip("\"'`([{")
+        if texto not in (".", ".."):
+            texto = texto.rstrip("\"'`)]}.,;:!?")
+        if texto == anterior:
+            break
+    return texto.strip()
+
+
+def _candidatos_caminho_no_texto(texto, base=None):
+    bruto = str(texto or "")
+    base = base or os.getcwd()
+    candidatos = []
+    todos_tokens = []
+    for pedaco in re.split(r"\s+", bruto):
+        token = _limpar_token_caminho(pedaco)
+        if not token:
+            continue
+        todos_tokens.append(token)
+        if token.startswith(("http://", "https://")):
+            continue
+        if "/" in token or token in (".", "..") or token.startswith(("~", "$HOME", "${HOME}")):
+            candidatos.append(token)
+            continue
+        # Nome relativo existente citado explicitamente (arquivo/pasta no diretório atual).
+        try:
+            resolvido = _realpath_seguro(token, base)
+            if os.path.exists(resolvido):
+                candidatos.append(token)
+        except (ValueError, OSError, TypeError):
+            pass
+    for correspondencia in re.finditer(r"[\"'`]([^\"'`\n]{1,500})[\"'`]", bruto):
+        valor = _limpar_token_caminho(correspondencia.group(1))
+        if valor:
+            candidatos.append(valor)
+    # Nomes relativos citados logo após palavras-chave de pasta/projeto.
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:pasta|diret[oó]rio|diretorio|projeto|folder)\s+"
+        r"(?:de\s+trabalho\s+)?(?:em\s+|no\s+|na\s+|do\s+|da\s+|chamad[ao]\s+)?[\"'`]?"
+        r"([^\s\"'`,;:!?()\[\]{}]+)",
+        bruto,
+    ):
+        candidatos.append(_limpar_token_caminho(correspondencia.group(1)))
+    # Enumerações explícitas de pastas/projetos: "pasta A, B e C".
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:pastas?|diret[oó]rios?|diretorios?|projetos?|folders?)\s+([^.;!?\n]+)",
+        bruto,
+    ):
+        trecho = correspondencia.group(1).strip()
+        if not re.search(r"\s+e\s+|,", trecho, re.IGNORECASE):
+            continue
+        for parte in re.split(r"\s*(?:,|\be\b)\s*", trecho, flags=re.IGNORECASE):
+            token = _limpar_token_caminho(parte)
+            if token and " " not in token and token.lower() not in {
+                "a", "o", "as", "os", "um", "uma", "de", "do", "da", "em", "no", "na", "para", "pra",
+            }:
+                candidatos.append(token)
+    # Nomes citados após verbos de leitura/listagem/análise.
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:leia|ler|liste|listar|analise|analisar|analisa|explore|explorar|explora|"
+        r"mostre|mostrar|mostra|abra|abrir|abre|ver|veja|exiba|exibir|inspecione|inspecionar|"
+        r"revise|revisar|audite|auditar|diagnostique|diagnosticar|carregue|carregar|"
+        r"procure|procurar|procura|pesquise|pesquisar|pesquisa)\s+"
+        r"(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+)?"
+        r"(?:(?:arquivos?|ficheiros?|pastas?|diret[oó]rios?|diretorios?|projetos?|folders?|conte[uú]do)\s+)?"
+        r"(?:(?:de|do|da|em|no|na)\s+)?"
+        r"(?:(?:pasta|diret[oó]rio|diretorio|projeto|folder)\s+)?[\"'`]?"
+        r"([^\s\"'`,;:!?()\[\]{}]+)",
+        bruto,
+    ):
+        candidatos.append(_limpar_token_caminho(correspondencia.group(1)))
+    # Nomes citados após verbos de escrita/edição/exclusão (inclusive arquivo novo).
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:criar|crie|cria|criando|escrever|escreva|grave|gravar|salvar|salve|"
+        r"gerar|gere|editar|edite|modificar|modifique|alterar|altere|atualizar|atualize|"
+        r"corrigir|corrija|consertar|conserte|implementar|implemente|refatorar|refatore|"
+        r"renomear|renomeie|mover|mova|copiar|copie|adicionar|adicione|inserir|insira|"
+        r"remover|remova|apagar|apague|excluir|exclua|deletar|delete|sobrescrever|sobrescreva|"
+        r"substituir|substitua|restaurar|restaure)\s+"
+        r"(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+)?(?:novo\s+|nova\s+)?"
+        r"(?:(?:arquivos?|ficheiros?|pastas?|diret[oó]rios?|diretorios?|projetos?|folders?)\s+)?"
+        r"(?:chamad[ao]\s+|com\s+nome\s+)?[\"'`]?"
+        r"([^\s\"'`,;:!?()\[\]{}]+)",
+        bruto,
+    ):
+        candidatos.append(_limpar_token_caminho(correspondencia.group(1)))
+    # Nomes citados após verbos de navegação e após 'cd'.
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:entrar|entre|entra|acessar|acesse|acessa|abrir|abra|abre|ir|vai|v[aá]|"
+        r"visitar|visite|mudar|mude|trocar|troque|voltar|volte)\s+"
+        r"(?:(?:para|pra|pro|ao|à|a|o|na|no|em|nessa|nesta|nesse|neste|dessa|desta)\s+)*"
+        r"(?:(?:pasta|diret[oó]rio|diretorio|projeto|folder)\s+)?[\"'`]?"
+        r"([^\s\"'`,;:!?()\[\]{}]+)",
+        bruto,
+    ):
+        valor = _limpar_token_caminho(correspondencia.group(1))
+        if valor.lower() not in {"pasta", "diretorio", "diretório", "projeto"}:
+            candidatos.append(valor)
+    for correspondencia in re.finditer(
+        r"(?i)\bcd\s+[\"'`]?([^\s\"'`,;:!?()\[\]{}]+)", bruto
+    ):
+        candidatos.append(_limpar_token_caminho(correspondencia.group(1)))
+    # Nomes de pasta/arquivo existentes citados como alvo explícito na frase.
+    for correspondencia in re.finditer(
+        r"(?i)\b(?:na|no|em|para|pra|de|do|da)\s+[\"'`]?([^\s\"'`,;:!?()\[\]{}]+)",
+        bruto,
+    ):
+        valor = _limpar_token_caminho(correspondencia.group(1))
+        if valor in todos_tokens and "/" not in valor:
+            try:
+                resolvido = _realpath_seguro(valor, base)
+                if os.path.isdir(resolvido) or os.path.isfile(resolvido):
+                    candidatos.append(valor)
+            except (ValueError, OSError, TypeError):
+                pass
+    # Argumentos de comandos ls/dir explícitos (inclusive após opções como -la).
+    for correspondencia in re.finditer(r"(?i)(?:^|[\s;&|])(?:ls|dir)\s+([^\n;|&]+)", bruto):
+        try:
+            partes_ls = shlex.split(correspondencia.group(1), posix=True)
+        except ValueError:
+            partes_ls = correspondencia.group(1).split()
+        for arg in partes_ls:
+            limpo = _limpar_token_caminho(arg)
+            if limpo and not limpo.startswith("-"):
+                candidatos.append(limpo)
+    return list(dict.fromkeys(c for c in candidatos if c))
+
+def _caminho_lexical_absoluto(caminho, base):
+    valor = str(caminho or "").strip()
+    if valor in ("", "~", "$HOME", "${HOME}"):
+        valor = TERMUX_HOME
+    elif valor.startswith("$HOME/"):
+        valor = os.path.join(TERMUX_HOME, valor[len("$HOME/"):])
+    elif valor.startswith("${HOME}/"):
+        valor = os.path.join(TERMUX_HOME, valor[len("${HOME}/"):])
+    elif valor.startswith("~/"):
+        valor = os.path.join(TERMUX_HOME, valor[2:])
+    else:
+        valor = os.path.expanduser(valor)
+    return os.path.normpath(valor if os.path.isabs(valor) else os.path.join(base, valor))
+
+
+def _tem_symlink_para_fora(caminho_lexical, base):
+    """Rejeita autorização automática quando um symlink escapa da pasta em que está.
+
+    Um link interno para outro ponto da mesma pasta é aceito; qualquer link cujo
+    destino final saia da pasta que o contém (inclusive via diretório intermediário)
+    é rejeitado antes de qualquer realpath.
+    """
+    caminho = os.path.normpath(caminho_lexical)
+    atual = os.path.sep
+    partes = [parte for parte in caminho.split(os.sep) if parte]
+    for parte in partes:
+        atual = os.path.join(atual, parte)
+        if os.path.islink(atual):
+            alvo = os.path.realpath(atual)
+            pai_lexical = os.path.dirname(atual)
+            if not caminho_esta_dentro(alvo, pai_lexical):
+                return True
+    return False
+
+def _resolver_pasta_de_candidato(candidato, base):
+    """Resolve um candidato a pasta existente ou pai de arquivo novo/existente."""
+    if not candidato or candidato.startswith(("http://", "https://")):
+        return None
+    try:
+        resolvido = _realpath_seguro(candidato, base)
+        lexical = _caminho_lexical_absoluto(candidato, base)
+    except (ValueError, OSError, TypeError):
+        return None
+    if _tem_symlink_para_fora(lexical, base):
+        return None
+    if os.path.isfile(resolvido):
+        pasta = os.path.dirname(resolvido)
+    elif os.path.isdir(resolvido):
+        pasta = resolvido
+    else:
+        ext = os.path.splitext(os.path.basename(candidato))[1].lower()
+        forte = (
+            "/" in candidato
+            or candidato in (".", "..")
+            or candidato.startswith(("~", "$HOME", "${HOME}"))
+            or ext in _EXTENSOES_ARQUIVO_NOVO
+        )
+        if not forte:
+            return None
+        pai = os.path.dirname(resolvido)
+        if not (pai and pai != resolvido and os.path.isdir(pai)):
+            return None
+        pasta = pai
+    pasta = os.path.realpath(pasta)
+    if not _alvo_pode_ser_autorizado(pasta):
+        return None
+    return pasta
+
+
+def extrair_pastas_explicitas(texto, cwd=None):
+    """Resolve alvos de pasta existentes citados explicitamente pelo usuário.
+
+    Arquivos existentes autorizam a pasta que os contém; um arquivo novo autoriza
+    a pasta pai existente. Caminhos protegidos (home/ancestrais/sistema) são ignorados
+    aqui e continuam bloqueados pelo servidor MCP. Quando a frase cita uma pasta
+    explícita e um nome relativo, o nome é resolvido dentro dessa pasta (e não no
+    CWD), evitando autorização lateral indevida.
+    """
+    base = os.path.realpath(cwd or os.getcwd())
+    candidatos = _candidatos_caminho_no_texto(texto, base)
+    pastas = []
+    bases_explicitas = []
+
+    def _bases_do_candidato(candidato):
+        bases = [base]
+        # Um nome simples ("chat", "MCPServer-ia") pode ser uma pasta irmã do CWD.
+        if ("/" not in candidato and candidato not in (".", "..")
+                and not candidato.startswith(("~", "$HOME", "${HOME}"))):
+            pai = os.path.dirname(base)
+            if pai and pai != base:
+                bases.append(pai)
+        return bases
+
+    # 1ª passada: diretórios existentes citados explicitamente viram alvos e bases.
+    for candidato in candidatos:
+        if not candidato or candidato.startswith(("http://", "https://")):
+            continue
+        for base_candidato in _bases_do_candidato(candidato):
+            try:
+                resolvido = _realpath_seguro(candidato, base_candidato)
+                lexical = _caminho_lexical_absoluto(candidato, base_candidato)
+            except (ValueError, OSError, TypeError):
+                continue
+            if _tem_symlink_para_fora(lexical, base_candidato):
+                continue
+            if os.path.isdir(resolvido):
+                pasta = os.path.realpath(resolvido)
+                if _alvo_pode_ser_autorizado(pasta):
+                    if pasta not in pastas:
+                        pastas.append(pasta)
+                    if pasta not in bases_explicitas:
+                        bases_explicitas.append(pasta)
+
+    # 2ª passada: arquivos existentes/novos e caminhos ainda não resolvidos.
+    for candidato in candidatos:
+        if not candidato or candidato.startswith(("http://", "https://")):
+            continue
+        if "/" not in candidato and not candidato.startswith(("~", "$HOME", "${HOME}", "..", ".")):
+            if bases_explicitas:
+                bases = bases_explicitas
+            else:
+                bases = _bases_do_candidato(candidato)
+        else:
+            bases = [base]
+        for b in bases:
+            pasta = _resolver_pasta_de_candidato(candidato, b)
+            if pasta and pasta not in pastas:
+                pastas.append(pasta)
+
+    normal = _normalizar_texto_intencao(texto)
+    if re.search(
+        r"\b(?:esta|essa|nesta|nessa|desta|dessa)\s+(?:pasta|diret[oó]rio|diretorio)|"
+        r"\b(?:pasta|diret[oó]rio|diretorio)\s+(?:atual|de\s+trabalho)\b|\baqui\b|\bnela\b",
+        normal,
+    ):
+        atual = os.path.realpath(cwd or os.getcwd())
+        if _alvo_pode_ser_autorizado(atual) and atual not in pastas:
+            pastas.append(atual)
+    return pastas
+
 def _operadores_shell(comando):
     """Tokeniza operadores sem confundir separadores protegidos por aspas simples."""
     try:
@@ -1338,10 +3242,55 @@ def _operadores_shell(comando):
         return ["?erro_de_parse?"]
 
 
+def _comando_de_teste_autorizado(comando):
+    """Permite apenas invocações diretas de runners de teste para chamadas do modelo."""
+    texto = str(comando or "").strip()
+    if not texto or "\n" in texto or _operadores_shell(texto):
+        return False
+    try:
+        partes = shlex.split(texto, posix=True)
+    except ValueError:
+        return False
+    if not partes:
+        return False
+    executavel = os.path.basename(partes[0])
+    argumentos = partes[1:]
+    if executavel in ("pytest", "pytest3", "vitest", "jest"):
+        return True
+    if executavel == "python" or re.fullmatch(r"python3(?:\.\d+)?", executavel):
+        return len(argumentos) >= 2 and argumentos[0] == "-m" and argumentos[1] in ("pytest", "unittest")
+    if executavel == "npm":
+        return argumentos[:1] == ["test"] or argumentos[:2] == ["run", "test"]
+    if executavel == "node":
+        return argumentos[:1] == ["--test"]
+    return False
+
+
+def _parece_comando_de_terminal(comando):
+    """Aceita comandos executáveis; frases naturais nunca viram payload de shell."""
+    try:
+        partes = shlex.split(str(comando or ""), posix=True)
+    except ValueError:
+        return False
+    if not partes:
+        return False
+    executavel = partes[0]
+    builtins = {"cd", "echo", "printf", "pwd", "test", "[", "true", "false", "export", "unset"}
+    if os.path.basename(executavel) in builtins:
+        return True
+    if shutil.which(executavel):
+        return True
+    if os.path.sep in executavel and os.path.isfile(os.path.expanduser(executavel)) and os.access(os.path.expanduser(executavel), os.X_OK):
+        return True
+    return False
+
+
 def classificar_comando_shell(comando, cwd=None):
     """Classifica comandos de shell; desconhecidos são tratados como importantes."""
     comando = str(comando or "").strip()
     if not comando:
+        return "importante"
+    if redacao_modulo.comando_menciona_credenciais(comando):
         return "importante"
     try:
         args = shlex.split(comando, posix=True)
@@ -1349,6 +3298,10 @@ def classificar_comando_shell(comando, cwd=None):
         return "importante"
     if not args:
         return "importante"
+    # Um pedido atual de testes passa pelo roteador de intenção e só aceita runners
+    # diretos, sem operadores; tratá-los como rotina evita confirmação redundante.
+    if _comando_de_teste_autorizado(comando):
+        return "rotina"
 
     # Expansões e encadeamentos podem esconder outras operações no mesmo comando.
     if _operadores_shell(comando) or "$((" in comando or "$(" in comando or "`" in comando or "\n" in comando:
@@ -1436,12 +3389,26 @@ def classificar_comando_shell(comando, cwd=None):
 
 
 def classificar_acao(nome, args):
-    if nome in ("listar_arquivos", "ler_arquivo", "procurar_arquivos"):
+    if nome in (
+        "listar_arquivos", "ler_arquivo", "procurar_arquivos",
+        "explorar_projeto", "analisar_codigo", "navegar_codigo",
+    ):
         return "leitura"
+    if nome == "gerenciar_dependencias":
+        acao_dep = str((args or {}).get("acao", "analisar")).strip().lower()
+        return "importante" if acao_dep in ("instalar", "atualizar") else "leitura"
+    if nome == "criar_backup_projeto":
+        acao_bkp = str((args or {}).get("acao", "criar")).strip().lower()
+        if acao_bkp == "listar":
+            return "leitura"
+        return "importante" if acao_bkp == "restaurar" else "rotina"
     if nome == "definir_diretorio":
+        if args.get("adicionar_raiz") and args.get("somente_leitura"):
+            # Autorização temporária apenas de leitura equivale a leitura.
+            return "leitura"
         return "importante" if args.get("adicionar_raiz") or args.get("definir_projeto") else "rotina"
     if nome == "executar_comando":
-        return classificar_comando_shell(args.get("comando", ""))
+        return classificar_comando_shell(args.get("comando", ""), os.getcwd())
     # A ferramenta remota e qualquer ferramenta não reconhecida podem ter efeitos laterais.
     return "importante"
 
@@ -1505,6 +3472,7 @@ def pedir_permissao(nome, args, acao):
     else:
         titulo = TOOL_LABEL.get(nome, nome)
         detalhes = json.dumps(args, ensure_ascii=False, sort_keys=True)
+    detalhes = redigir(detalhes)
     console.print(f"\n[{AMBAR}]╭─ Autorizar {escape(titulo)} ({acao})[/]")
     console.print(f"[{AMBAR}]│[/] [{BRANCO}]{escape(detalhes[:500])}[/]")
     console.print(f"[{AMBAR}]╰─[/] Executar esta ação?")
@@ -1543,23 +3511,423 @@ def texto_da_ferramenta(resultado):
     return texto if texto else "(sem saída)"
 
 
-async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_saida=False):
+async def _chamar_definir_diretorio(session, argumentos):
+    resposta = await session.call_tool("definir_diretorio", arguments=argumentos)
+    texto = texto_da_ferramenta(resposta)
+    if getattr(resposta, "isError", False) or texto.startswith("Erro"):
+        raise RuntimeError(texto)
+    return texto
+
+
+def _quer_escrita_segura(intencoes):
+    """Escrita/edição construtiva explícita; exclusão/sobrescrita exigem confirmação própria."""
+    intencoes = set(intencoes or ())
+    return "escrita" in intencoes and not ({"exclusao", "sobrescrita"} & intencoes)
+
+
+async def trocar_diretorio_sincronizado(
+    session,
+    nova_pasta,
+    *,
+    contexto=None,
+    config=None,
+    sessao=None,
+    autorizar_raiz=False,
+    somente_leitura=False,
+    definir_projeto=None,
+    manter_cwd=False,
+    verificar_pwd=True,
+    confirmar_permissao=True,
+):
+    """Move/authoriza uma pasta sincronizando cliente, MCP, contexto e config.
+
+    - autorizar_raiz=True: pedido explícito do usuário; fora das raízes atuais a
+      pasta é validada e adicionada a ALLOWED_ROOTS (exceto Home/ancestrais/sistema).
+    - manter_cwd=True: autoriza para leitura/análise sem alterar o diretório atual.
+    - somente_leitura=True: autorização temporária da sessão (não persiste em config/contexto).
+    """
+    if somente_leitura and not autorizar_raiz:
+        raise PermissionError("Autorização somente leitura exige autorizar_raiz=True.")
+    cwd_atual = os.path.realpath(os.getcwd())
+    alvo = _realpath_seguro(nova_pasta, cwd_atual)
+    if not os.path.isdir(alvo):
+        raise ValueError(
+            f"A pasta '{nova_pasta}' não existe ou não é um diretório. "
+            f"CWD atual: '{cwd_atual}'. Caminho resolvido: '{alvo}'. "
+            "Caminhos relativos são resolvidos a partir do CWD atual."
+        )
+    if not os.access(alvo, os.R_OK | os.X_OK):
+        raise PermissionError(f"Sem permissão para acessar a pasta: {alvo}")
+
+    homes_protegidas = _homes_termux_protegidas()
+    alvo_eh_home = alvo in homes_protegidas
+    alvo_eh_ancestral_de_home = any(
+        home != alvo and caminho_esta_dentro(home, alvo) for home in homes_protegidas
+    )
+    if confirmar_permissao and sessao is not None and hasattr(sessao, "permissao"):
+        argumentos_permissao = {
+            "pasta": alvo,
+            "adicionar_raiz": bool(autorizar_raiz and not alvo_eh_home),
+            "definir_projeto": bool(autorizar_raiz and not alvo_eh_home),
+            "somente_leitura": bool(somente_leitura),
+            "alterar_cwd": not bool(manter_cwd),
+        }
+        acao_diretorio = classificar_acao("definir_diretorio", argumentos_permissao)
+        nivel_permissao = sessao.permissao if sessao.permissao in PERMISSOES else "restrita"
+        if (precisa_confirmacao(nivel_permissao, acao_diretorio)
+                and not autorizar_acao("definir_diretorio", argumentos_permissao, acao_diretorio, sessao)):
+            raise PermissionError("Navegação cancelada pela política de permissões.")
+    temporarias = []
+    if contexto is not None:
+        temporarias = [
+            os.path.realpath(r)
+            for r in getattr(contexto, "raizes_temporarias_leitura", [])
+        ]
+    raizes_atuais = [os.path.realpath(r) for r in RAIZES_CAMINHO_AUTORIZADAS]
+    ja_autorizada = any(caminho_esta_dentro(alvo, r) for r in raizes_atuais)
+    coberto_temp = any(caminho_esta_dentro(alvo, t) for t in temporarias)
+
+    adicionar_raiz = False
+    if autorizar_raiz:
+        if alvo_eh_ancestral_de_home:
+            raise PermissionError(
+                "Pastas ancestrais do TERMUX_HOME não podem ser acessadas nem autorizadas."
+            )
+        if alvo_eh_home:
+            if manter_cwd:
+                raise PermissionError(
+                    "TERMUX_HOME é permitido somente para navegação; não pode ser autorizado como raiz de arquivos."
+                )
+            # Navegação ao Home continua sem conceder acesso a arquivos.
+        else:
+            _validar_pasta_para_autorizacao(alvo)
+            if not ja_autorizada:
+                adicionar_raiz = True
+            elif coberto_temp and not somente_leitura:
+                # Pedido explícito de escrita promove a pasta temporária a raiz completa.
+                adicionar_raiz = True
+
+    projeto_atual = ""
+    if contexto is not None:
+        projeto_atual = str(contexto.estado.get("projeto") or "")
+    if definir_projeto is not None:
+        definir_projeto_efetivo = bool(definir_projeto) and not manter_cwd
+    elif not manter_cwd and autorizar_raiz and not alvo_eh_home:
+        if adicionar_raiz:
+            definir_projeto_efetivo = True
+        elif projeto_atual:
+            definir_projeto_efetivo = not caminho_esta_dentro(alvo, projeto_atual)
+        else:
+            definir_projeto_efetivo = True
+    else:
+        definir_projeto_efetivo = False
+
+    argumentos = {
+        "pasta": alvo,
+        "adicionar_raiz": bool(adicionar_raiz),
+        "definir_projeto": bool(definir_projeto_efetivo),
+        "somente_leitura": bool(somente_leitura and adicionar_raiz),
+        "alterar_cwd": not bool(manter_cwd),
+    }
+    texto_mcp = await _chamar_definir_diretorio(session, argumentos)
+    if adicionar_raiz:
+        linha_roots = next(
+            (linha for linha in texto_mcp.splitlines() if linha.startswith("ALLOWED_ROOTS:")),
+            "",
+        )
+        valores_roots = [p.strip() for p in linha_roots.split(":", 1)[-1].split(",") if p.strip()]
+        if not any(os.path.realpath(p) == alvo for p in valores_roots):
+            raise RuntimeError(
+                f"O servidor MCP não confirmou a raiz autorizada '{alvo}'. Retorno: {texto_mcp}"
+            )
+
+    if verificar_pwd:
+        esperado = cwd_atual if manter_cwd else alvo
+        try:
+            verificacao = await session.call_tool("executar_comando", arguments={"comando": "pwd"})
+            caminho_confirmado = texto_da_ferramenta(verificacao).strip()
+            erro_verificacao = bool(getattr(verificacao, "isError", False))
+        except Exception as erro_verificacao_exc:
+            raise RuntimeError(f"Falha ao confirmar o diretório com pwd: {erro_verificacao_exc}") from erro_verificacao_exc
+        if (erro_verificacao or caminho_confirmado.startswith("Erro")
+                or os.path.realpath(caminho_confirmado) != esperado):
+            raise RuntimeError(
+                f"A navegação não foi confirmada por pwd. Esperado: '{esperado}'. "
+                f"Retorno: '{caminho_confirmado}'"
+            )
+
+    if not manter_cwd:
+        os.chdir(alvo)
+        if os.path.realpath(os.getcwd()) != alvo:
+            raise RuntimeError(f"O processo local não confirmou o diretório: {os.getcwd()}")
+
+    temporarias_set = set(temporarias)
+    persistentes = [r for r in raizes_atuais if r not in temporarias_set]
+    temporarias_restantes = list(temporarias)
+    if somente_leitura:
+        if adicionar_raiz and alvo not in raizes_atuais:
+            configurar_raizes_caminho(raizes_atuais + [alvo])
+        if contexto is not None and adicionar_raiz:
+            contexto.adicionar_raiz_temporaria_leitura(alvo)
+        raizes_finais_cliente = list(RAIZES_CAMINHO_AUTORIZADAS)
+    else:
+        if adicionar_raiz:
+            temporarias_restantes = [
+                t for t in temporarias_restantes
+                if not caminho_esta_dentro(t, alvo)
+            ]
+            if alvo not in persistentes:
+                persistentes.append(alvo)
+        cliente_roots = list(dict.fromkeys(persistentes + temporarias_restantes))
+        configurar_raizes_caminho(cliente_roots)
+        raizes_finais_cliente = list(RAIZES_CAMINHO_AUTORIZADAS)
+        if contexto is not None:
+            if hasattr(contexto, "definir_raizes_temporarias_leitura"):
+                contexto.definir_raizes_temporarias_leitura(temporarias_restantes)
+            contexto.definir_raizes_autorizadas(persistentes)
+
+    if contexto is not None:
+        if not manter_cwd:
+            contexto.definir_cwd(alvo)
+        if definir_projeto_efetivo:
+            contexto.definir_projeto(alvo)
+        contexto.registrar_operacao(
+            "definir_diretorio",
+            f"{'Raiz autorizada (leitura temporária)' if somente_leitura else ('Raiz autorizada' if adicionar_raiz else 'Diretório')}: {alvo}",
+        )
+
+    if config is not None:
+        mudou_config = False
+        if not manter_cwd and config.get("diretorio_trabalho") != alvo:
+            config["diretorio_trabalho"] = alvo
+            mudou_config = True
+        if not somente_leitura and config.get("raizes_autorizadas") != persistentes:
+            config["raizes_autorizadas"] = list(persistentes)
+            mudou_config = True
+        if definir_projeto_efetivo and config.get("raiz_projeto") != alvo:
+            config["raiz_projeto"] = alvo
+            mudou_config = True
+        if sessao is not None and getattr(sessao, "config", None) is None:
+            sessao.config = config
+        if mudou_config:
+            try:
+                salvar_config(config)
+            except Exception:
+                pass
+    return alvo
+
+
+async def trocar_diretorio(session, nova_pasta, autorizar_raiz=False, **kwargs):
+    """Alias público para sincronizar CWD/ALLOWED_ROOTS entre cliente, MCP e contexto."""
+    return await trocar_diretorio_sincronizado(
+        session, nova_pasta, autorizar_raiz=autorizar_raiz, **kwargs
+    )
+
+
+async def autorizar_pastas_do_pedido(
+    session,
+    texto,
+    *,
+    contexto=None,
+    config=None,
+    sessao=None,
+    verificar_pwd=True,
+    incluir_pasta_atual=False,
+):
+    """Autoriza pastas citadas explicitamente em listar/ler/pesquisar/analisar/criar/editar.
+
+    A autorização de leitura é temporária (somente leitura, sem trocar CWD/PROJECT_ROOT
+    e sem persistir em config/contexto). Escrita explícita promove a raiz conforme a política.
+    """
+    intencoes = detectar_intencoes_usuario(texto)
+    if sessao is not None:
+        sessao.intencoes_turno = set(intencoes)
+        sessao.texto_usuario_turno = str(texto or "")
+    quer_escrita = _quer_escrita_segura(intencoes)
+    atual = os.path.realpath(os.getcwd())
+    alvos = extrair_pastas_explicitas(texto, atual)
+    projeto_ativo = contexto.estado.get("projeto") if contexto is not None else None
+    escopo_anterior = contexto.obter_escopo_tarefa() if contexto is not None else ""
+    escopo_principal, escopos_tarefa = detectar_escopo_tarefa(
+        texto, cwd=atual, projeto=projeto_ativo, escopo_anterior=escopo_anterior,
+    )
+    if sessao is not None and escopo_principal:
+        sessao.escopo_turno = escopo_principal
+    for escopo in [escopo_principal] + list(escopos_tarefa or []):
+        if not escopo:
+            continue
+        try:
+            if os.path.isdir(escopo) and _alvo_pode_ser_autorizado(escopo):
+                real = os.path.realpath(escopo)
+                if real not in alvos:
+                    alvos.append(real)
+        except (OSError, TypeError, ValueError):
+            continue
+    if incluir_pasta_atual and _alvo_pode_ser_autorizado(atual) and atual not in alvos:
+        if escopo_principal or _pedido_relacionado_a_arquivos(texto):
+            alvos.append(atual)
+    normal = _normalizar_texto_intencao(texto)
+    if not alvos and not re.search(r"(?:^|\s)(?:/|\.\.?/|~|\$HOME)", str(texto or "")):
+        if re.search(
+            r"\b(?:analis\w*|explor\w*|list\w*|ler|leia|pesquis\w*|procur\w*|"
+            r"revis\w*|audit\w*|diagnostic\w*)\b",
+            normal,
+        ) and _alvo_pode_ser_autorizado(atual):
+            alvos.append(atual)
+
+    temporarias = []
+    if contexto is not None:
+        temporarias = [
+            os.path.realpath(r)
+            for r in getattr(contexto, "raizes_temporarias_leitura", [])
+        ]
+    persistente_set = {r for r in temporarias}
+    persistentes = [
+        os.path.realpath(r) for r in RAIZES_CAMINHO_AUTORIZADAS
+        if os.path.realpath(r) not in persistente_set
+    ]
+    autorizadas = []
+    for alvo in alvos:
+        alvo = os.path.realpath(alvo)
+        ja_persistente = any(caminho_esta_dentro(alvo, r) for r in persistentes)
+        coberto_temp = any(caminho_esta_dentro(alvo, t) for t in temporarias)
+        if ja_persistente:
+            if alvo not in autorizadas:
+                autorizadas.append(alvo)
+            continue
+        if not quer_escrita and coberto_temp:
+            if alvo not in autorizadas:
+                autorizadas.append(alvo)
+            continue
+        try:
+            await trocar_diretorio_sincronizado(
+                session,
+                alvo,
+                contexto=contexto,
+                config=config,
+                sessao=sessao,
+                autorizar_raiz=True,
+                somente_leitura=not quer_escrita,
+                manter_cwd=True,
+                definir_projeto=False,
+                verificar_pwd=verificar_pwd,
+                confirmar_permissao=False,
+            )
+            if alvo not in autorizadas:
+                autorizadas.append(alvo)
+        except Exception as erro_autorizacao:
+            _registrar_evidencia_turno(
+                sessao, "definir_diretorio", {"pasta": alvo},
+                f"Erro ao autorizar pasta: {erro_autorizacao}", True, atual,
+            )
+            continue
+    if quer_escrita and not autorizadas:
+        # Pedido explícito de escrita sem alvo nominal: promove a raiz temporária que cobre o CWD.
+        for temp in temporarias:
+            if caminho_esta_dentro(atual, temp):
+                try:
+                    await trocar_diretorio_sincronizado(
+                        session,
+                        temp,
+                        contexto=contexto,
+                        config=config,
+                        sessao=sessao,
+                        autorizar_raiz=True,
+                        somente_leitura=False,
+                        manter_cwd=True,
+                        definir_projeto=False,
+                        verificar_pwd=verificar_pwd,
+                        confirmar_permissao=False,
+                    )
+                    autorizadas.append(temp)
+                except Exception as erro_autorizacao:
+                    _registrar_evidencia_turno(
+                        sessao, "definir_diretorio", {"pasta": temp},
+                        f"Erro ao promover raiz temporária: {erro_autorizacao}", True, atual,
+                    )
+                break
+    if sessao is not None:
+        sessao.pastas_autorizadas_turno = list(autorizadas)
+    return autorizadas
+
+
+async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_saida=False, explicito=False):
     modo_saida = getattr(sessao, "modo_saida", "normal")
+    cwd_chamada = os.path.realpath(os.getcwd())
     if isinstance(args, str):
         try:
             args = json.loads(args) if args else {}
         except Exception as e:
-            texto = f"Erro nos argumentos da ferramenta: {e}"
+            texto = redigir(f"Erro nos argumentos da ferramenta: {e}")
             msg_erro(f"Argumentos inválidos para {TOOL_LABEL.get(nome, nome)}: {redigir(str(e))} (use /ultimo para detalhes)")
             sessao.ultimo_resultado = texto
+            _registrar_evidencia_turno(sessao, nome, {}, texto, True, cwd_chamada)
             return texto
 
     args = dict(args or {})
+    evidencias_cache = _garantir_evidencias_turno(sessao)
+    cache_key = _chave_cache_ferramenta(nome, args) if nome in FERRAMENTAS_LEITURA_DEDUPLICAVEIS else ""
+    if cache_key and cache_key in evidencias_cache["cache_sucesso"]:
+        texto_cache = evidencias_cache["cache_sucesso"][cache_key]
+        sessao.ultimo_resultado = texto_cache
+        return texto_cache
+    intencao_turno = getattr(sessao, "intencao_usuario_turno", "")
+    if nome in FERRAMENTAS_MUTAVEIS and intencao_turno and intencao_turno not in ("correcao", "criacao_ou_edicao", "alteracao_descritiva"):
+        texto = "Erro: alteração bloqueada pelo roteador de intenção; o pedido atual não autorizou modificar arquivos."
+        msg_erro(texto)
+        sessao.ultimo_resultado = texto
+        _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
+        return texto
+    if (nome == "executar_comando" and not explicito and intencao_turno
+            and (intencao_turno != "testes" or not _comando_de_teste_autorizado(args.get("comando", "")))):
+        comando_bloqueado = str(args.get("comando", "")).strip()
+        chave_bloqueio = (nome, comando_bloqueado)
+        bloqueios = getattr(sessao, "bloqueios_roteador_turno", None)
+        if not isinstance(bloqueios, dict):
+            bloqueios = {}
+            sessao.bloqueios_roteador_turno = bloqueios
+        ocorrencias = int(bloqueios.get(chave_bloqueio, 0)) + 1
+        bloqueios[chave_bloqueio] = ocorrencias
+        if ocorrencias == 1:
+            texto = (
+                "Erro: Bash bloqueado pelo roteador de intenção. Para análise e leitura, use ferramentas MCP de projeto/arquivos; "
+                "para testes solicitados, use validar_projeto ou um runner direto aprovado. Comandos arbitrários exigem !."
+            )
+            msg_erro(texto)
+        else:
+            texto = (
+                "Esta mesma chamada Bash já foi recusada neste turno. Não a repita: use a ferramenta MCP apropriada "
+                "(explorar_projeto/ler_arquivo para análise; validar_projeto ou runner de testes aprovado para testes)."
+            )
+        sessao.ultimo_resultado = texto
+        _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
+        return texto
+    if nome == "executar_comando" and not explicito and not _parece_comando_de_terminal(args.get("comando", "")):
+        texto = (
+            "Erro: chamada Bash bloqueada porque o conteúdo não parece um comando de terminal executável. "
+            "Interprete a solicitação como linguagem natural e use as ferramentas MCP adequadas."
+        )
+        msg_erro(texto)
+        sessao.ultimo_resultado = texto
+        _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
+        return texto
+    if nome == "executar_comando" and redacao_modulo.comando_menciona_credenciais(args.get("comando", "")):
+        if status:
+            status.parar()
+            status.iniciar()
+        texto = "Erro: Comando bloqueado: o comando referencia caminho de credenciais ou material privado."
+        msg_erro(texto)
+        sessao.ultimo_resultado = texto
+        _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
+        return texto
     if modo_saida in ("diagnostico", "depuracao"):
         mostrar_ferramenta(nome, args)
     tipo_acao = classificar_acao(nome, args)
     nivel = sessao.permissao if sessao.permissao in PERMISSOES else "restrita"
-    if precisa_confirmacao(nivel, tipo_acao):
+    autorizacao_escrita_explicita = (
+        nome in FERRAMENTAS_MUTAVEIS and intencao_turno in ("correcao", "criacao_ou_edicao")
+    )
+    if precisa_confirmacao(nivel, tipo_acao) and not autorizacao_escrita_explicita:
         if status:
             status.parar()
         autorizado = autorizar_acao(nome, args, tipo_acao, sessao)
@@ -1569,10 +3937,32 @@ async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_
             texto = "O usuário negou a execução desta ação."
             msg_erro(texto)
             sessao.ultimo_resultado = texto
+            _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
             return texto
 
     houve_erro = False
     try:
+        if nome in FERRAMENTAS_MUTAVEIS:
+            # Toda alteração solicitada recebe backup exclusivo antes de chamar a ferramenta mutável.
+            try:
+                resposta_backup = await session.call_tool(
+                    "criar_backup_projeto", arguments={"origem": ".", "acao": "criar"}
+                )
+                texto_backup = redigir(texto_da_ferramenta(resposta_backup))
+                erro_backup = bool(getattr(resposta_backup, "isError", False)) or not texto_backup.startswith("Backup criado com sucesso")
+            except Exception as erro:
+                texto_backup = f"Erro ao criar backup antes de {nome}: {redigir(str(erro))}"
+                erro_backup = True
+            _registrar_evidencia_turno(
+                sessao, "criar_backup_projeto", {"origem": ".", "acao": "criar"},
+                texto_backup, erro_backup, cwd_chamada,
+            )
+            if erro_backup:
+                texto = f"Erro: alteração cancelada porque o backup obrigatório falhou. Detalhe original: {texto_backup}"
+                sessao.ultimo_resultado = redigir(texto)
+                _registrar_evidencia_turno(sessao, nome, args, texto, True, cwd_chamada)
+                msg_erro(texto)
+                return texto
         comando_cd = None
         if nome == "executar_comando":
             try:
@@ -1582,24 +3972,45 @@ async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_
             except ValueError:
                 pass
         if comando_cd is not None:
-            destino_cd = resolver_destino_cd(comando_cd)
-            resultado = await session.call_tool("definir_diretorio", arguments={"pasta": destino_cd})
-            texto = texto_da_ferramenta(resultado)
-            houve_erro = bool(getattr(resultado, "isError", False))
-            if not getattr(resultado, "isError", False) and not texto.startswith("Erro"):
-                verificacao = await session.call_tool("executar_comando", arguments={"comando": "pwd"})
-                pwd_real = texto_da_ferramenta(verificacao).strip()
-                if (getattr(verificacao, "isError", False) or os.path.realpath(pwd_real) != destino_cd):
-                    houve_erro = True
-                    texto = f"Navegação não confirmada por pwd: {pwd_real}"
-                else:
-                    os.chdir(destino_cd)
-                    if getattr(sessao, "contexto", None):
-                        sessao.contexto.definir_cwd(destino_cd)
+            destino_cd = resolver_destino_cd(comando_cd, cwd_chamada)
+            try:
+                await trocar_diretorio_sincronizado(
+                    session,
+                    destino_cd,
+                    contexto=getattr(sessao, "contexto", None),
+                    config=getattr(sessao, "config", None),
+                    sessao=sessao,
+                    autorizar_raiz=False,
+                    manter_cwd=False,
+                    verificar_pwd=True,
+                    confirmar_permissao=False,
+                )
+                texto = f"CWD: {os.path.realpath(os.getcwd())}"
+                houve_erro = False
+            except Exception as erro_cd:
+                houve_erro = True
+                texto = f"Erro ao alterar diretório: {erro_cd}"
         else:
-            resultado = await session.call_tool(nome, arguments=args)
-            texto = texto_da_ferramenta(resultado)
-            houve_erro = bool(getattr(resultado, "isError", False))
+            max_retries_leitura = 1 if nome in FERRAMENTAS_LEITURA_DEDUPLICAVEIS else 0
+            for tentativa in range(max_retries_leitura + 1):
+                try:
+                    resultado = await session.call_tool(nome, arguments=args)
+                    texto = texto_da_ferramenta(resultado)
+                    houve_erro = bool(getattr(resultado, "isError", False))
+                    if houve_erro and tentativa < max_retries_leitura and classificar_falha_ferramenta(texto, True) in ("conexao", "timeout"):
+                        evidencias_cache["falhas_recuperadas"].append({
+                            "ferramenta": nome, "erro": redigir(texto), "tentativa": tentativa + 1,
+                        })
+                        continue
+                    break
+                except Exception as erro_mcp:
+                    texto = f"Erro na ferramenta: {erro_mcp}"
+                    houve_erro = True
+                    if tentativa >= max_retries_leitura or classificar_falha_ferramenta(texto) not in ("conexao", "timeout"):
+                        break
+                    evidencias_cache["falhas_recuperadas"].append({
+                        "ferramenta": nome, "erro": redigir(texto), "tentativa": tentativa + 1,
+                    })
     except Exception as erro_mcp:
         houve_erro = True
         texto = f"Erro na ferramenta: {erro_mcp}"
@@ -1608,9 +4019,11 @@ async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_
     if nome == "ler_arquivo" and not texto.startswith(("Erro", "Leitura bloqueada", "O arquivo parece binário")):
         sessao.modo_diagnostico_turno = True
     comando = args.get("comando", "")
-    falha = houve_erro or texto.lower().startswith(("erro", "falha", "o usuário negou", "leitura bloqueada", "o arquivo parece binário"))
-    codigo_retorno = re.search(r"\[código de retorno:\s*(-?\d+)\]", texto, re.IGNORECASE)
-    falha = falha or bool(codigo_retorno and int(codigo_retorno.group(1)) != 0)
+    tipo_falha = classificar_falha_ferramenta(texto, is_error=houve_erro)
+    falha = tipo_falha not in ("", "warning")
+    _registrar_evidencia_turno(sessao, nome, args, texto, falha, cwd_chamada)
+    if not falha and cache_key:
+        _garantir_evidencias_turno(sessao)["cache_sucesso"][cache_key] = texto
     if mostrar_saida or modo_saida == "depuracao":
         if modo_saida == "depuracao":
             mostrar_ferramenta(nome, args)
@@ -1626,8 +4039,10 @@ async def executar_ferramenta(session, nome, args, sessao, status=None, mostrar_
         arquivo = ""
         if nome == "ler_arquivo" and not texto.startswith(("Erro", "Leitura bloqueada")):
             arquivo = os.path.realpath(os.path.join(os.getcwd(), str(args.get("arquivo", ""))))
-        argumentos_resumo = ", ".join(f"{k}={v}" for k, v in args.items())
-        estado_execucao = "falha" if houve_erro or texto.lower().startswith(("erro", "falha", "comando interrompido", "leitura bloqueada")) or "[código de retorno:" in texto.lower() else "concluída"
+        argumentos_resumo = redigir(", ".join(f"{k}={v}" for k, v in args.items()))
+        codigos_retorno = re.findall(r"\[código de retorno:\s*(-?\d+)\]", texto, re.IGNORECASE)
+        retorno_diferente_zero = any(int(codigo) != 0 for codigo in codigos_retorno)
+        estado_execucao = "falha" if houve_erro or retorno_diferente_zero or texto.lower().startswith(("erro", "falha", "comando interrompido", "leitura bloqueada")) else "concluída"
         contexto.registrar_operacao(nome, f"{estado_execucao}; {argumentos_resumo}", arquivo=arquivo)
         if nome == "listar_arquivos":
             contexto.registrar_pastas_listadas(texto)
@@ -1659,7 +4074,7 @@ def formatar_conversas(conversa, limite=None, limite_chars=600):
     linhas = []
     for mensagem in mensagens:
         papel = mensagem.get("role") if isinstance(mensagem, dict) else "assistant"
-        conteudo = str(mensagem.get("content") or "") if isinstance(mensagem, dict) else str(mensagem)
+        conteudo = redigir(str(mensagem.get("content") or "") if isinstance(mensagem, dict) else str(mensagem))
         turno = mensagem.get("turno") if isinstance(mensagem, dict) else None
         usuario = papel == "user"
         rotulo = "você" if usuario else "IA "
@@ -1788,19 +4203,29 @@ def validar_diretorio_trabalho(pasta):
 
 
 def detectar_raiz_projeto(pasta):
-    """Encontra uma raiz de projeto até dois níveis acima, sem autorizar a home inteira."""
-    atual = os.path.realpath(os.path.expanduser(pasta))
-    inicio = atual
-    home = os.path.realpath(os.path.expanduser("~"))
+    """Encontra uma raiz de projeto até dois níveis acima, sem autorizar a home inteira.
+
+    Pastas irmãs sem marcador próprio não herdam o projeto de TERMUX_HOME (por
+    exemplo, um package.json na home não transforma 'chat' em 'home').
+    """
+    inicio = os.path.realpath(os.path.expanduser(str(pasta)))
+    if not os.path.isdir(inicio):
+        return inicio
+    homes = _homes_termux_protegidas()
+    atual = inicio
     marcadores = (".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "setup.py", "requirements.txt", "pom.xml")
     for _ in range(3):
-        if (atual != home or inicio == home) and any(os.path.exists(os.path.join(atual, marcador)) for marcador in marcadores):
+        if atual in homes or any(
+            home != atual and caminho_esta_dentro(home, atual) for home in homes
+        ):
+            break
+        if any(os.path.exists(os.path.join(atual, marcador)) for marcador in marcadores):
             return atual
         pai = os.path.dirname(atual)
         if pai == atual:
             break
         atual = pai
-    return os.path.realpath(pasta)
+    return inicio
 
 
 def resolver_diretorio_inicial(config, pasta_padrao=None):
@@ -1817,6 +4242,83 @@ def resolver_diretorio_inicial(config, pasta_padrao=None):
 def capturar_session_home():
     """Captura o diretório do processo no início desta execução, sem usar estado persistido."""
     return validar_diretorio_trabalho(os.getcwd())
+
+
+def reconciliar_projeto_inicial(pasta_inicial, config=None, session_home=None):
+    """Fonte única do CWD, PROJECT_ROOT e ALLOWED_ROOTS no início da sessão.
+
+    Um PROJECT_ROOT salvo só é preservado se for coerente com a pasta inicial
+    (contém a pasta inicial ou está contido nela) e nunca aponta para uma home
+    protegida. Configurações antigas com CWD e projeto de pastas diferentes são
+    corrigidas para o projeto coerente da pasta inicial.
+    """
+    pasta_inicial = validar_diretorio_trabalho(pasta_inicial)
+    config = config if isinstance(config, dict) else {}
+    session_home = os.path.realpath(os.path.expanduser(session_home or pasta_inicial))
+    homes = _homes_termux_protegidas()
+
+    def _projeto_valido(caminho):
+        if not isinstance(caminho, str) or not caminho:
+            return False
+        try:
+            real = validar_diretorio_trabalho(caminho)
+        except (OSError, TypeError, ValueError):
+            return False
+        if real in homes or _caminho_sensivel_sistema(real):
+            return False
+        return bool(_alvo_pode_ser_autorizado(real))
+
+    salvo = None
+    bruto_salvo = config.get("raiz_projeto")
+    if isinstance(bruto_salvo, str) and bruto_salvo.strip() and pasta_inicial not in homes:
+        try:
+            candidato = validar_diretorio_trabalho(bruto_salvo)
+        except (OSError, TypeError, ValueError):
+            candidato = None
+        if (candidato and _projeto_valido(candidato)
+                and (caminho_esta_dentro(pasta_inicial, candidato)
+                     or caminho_esta_dentro(candidato, pasta_inicial))):
+            salvo = candidato
+    if salvo:
+        raiz_projeto = salvo
+    else:
+        detectado = detectar_raiz_projeto(pasta_inicial)
+        if _projeto_valido(detectado):
+            raiz_projeto = detectado
+        elif _projeto_valido(pasta_inicial):
+            raiz_projeto = pasta_inicial
+        else:
+            raiz_projeto = validar_diretorio_trabalho(BASE_DIR)
+
+    raizes_base = []
+    if raiz_projeto not in homes:
+        raizes_base.append(raiz_projeto)
+    if pasta_inicial != session_home and pasta_inicial not in homes:
+        raizes_base.append(pasta_inicial)
+
+    raizes_config = config.get("raizes_autorizadas", [])
+    if not isinstance(raizes_config, list):
+        raizes_config = []
+    raizes_persistidas = []
+    for r in raizes_config:
+        if not isinstance(r, str):
+            continue
+        try:
+            expandido = os.path.expanduser(r)
+            if not os.path.isdir(expandido):
+                continue
+            real = os.path.realpath(expandido)
+        except (OSError, TypeError, ValueError):
+            continue
+        if _projeto_valido(real) and real not in raizes_persistidas:
+            raizes_persistidas.append(real)
+    raizes_autorizadas = list(dict.fromkeys(raizes_base + raizes_persistidas))
+
+    if isinstance(config, dict):
+        config["diretorio_trabalho"] = pasta_inicial
+        config["raiz_projeto"] = raiz_projeto
+        config["raizes_autorizadas"] = list(raizes_autorizadas)
+    return raiz_projeto, raizes_autorizadas
 
 
 def extrair_argumento_comando_pasta(texto):
@@ -1851,6 +4353,9 @@ def argumentos_ls_direto(texto):
 
 def extrair_pedido_navegacao(texto):
     """Retorna o caminho de um pedido explícito para entrar em uma pasta, ou None."""
+    bruto = texto.strip()
+    if any(sep in bruto for sep in ("\n", "\r", ";")):
+        return None
     padrao = re.compile(
         r"^(?:por favor\s+)?(?:entrar|entra|entre|acessar|acesse|acessa|abrir|abra|abre|ir|vá|vai)\s+"
         r"(?:(?:nessa|na|em|para a|para|à)\s+)?"
@@ -1859,11 +4364,17 @@ def extrair_pedido_navegacao(texto):
         r"[\s:,.!?-]*(.*)$",
         re.IGNORECASE,
     )
-    correspondencia = padrao.match(texto.strip())
+    correspondencia = padrao.match(bruto)
     if not correspondencia:
         return None
-    caminho = correspondencia.group(1).strip().strip("\"'")
-    return caminho.rstrip("!?,;").strip()
+    caminho = correspondencia.group(1).strip().strip("\"'").rstrip("!?,;").strip()
+    if re.search(
+        r"\s+e\s+(?:leia|ler|analise|analisar|liste|listar|procure|procurar|mostre|mostrar|explique|explicar|verifique|verificar|resuma|resumir)\b",
+        caminho,
+        re.IGNORECASE,
+    ):
+        return None
+    return caminho
 
 
 def _normalizar_intencao_diretorio(texto):
@@ -1923,6 +4434,13 @@ async def main():
     # SESSION_HOME é o diretório real de lançamento e não muda quando CWD muda.
     session_home = capturar_session_home()
     config = carregar_config()
+    estado_projeto_compartilhado = contexto_modulo.carregar_estado_projeto_compartilhado(
+        os.path.join(BASE_DIR, "tuxassist_context.json")
+    )
+    if estado_projeto_compartilhado.get("cwd"):
+        config["diretorio_trabalho"] = estado_projeto_compartilhado["cwd"]
+        config["raiz_projeto"] = estado_projeto_compartilhado.get("projeto", estado_projeto_compartilhado["cwd"])
+        config["raizes_autorizadas"] = estado_projeto_compartilhado.get("raizes_autorizadas", [])
     pasta_salva = config.get("diretorio_trabalho")
     try:
         pasta_inicial = resolver_diretorio_inicial(config)
@@ -1930,36 +4448,37 @@ async def main():
             msg_sistema(f"Pasta salva indisponível; usando a pasta do projeto: {pasta_inicial}")
         os.chdir(pasta_inicial)
     except (OSError, ValueError) as erro:
+        pasta_inicial = os.path.realpath(os.getcwd())
         msg_sistema(f"Não consegui acessar a pasta do projeto; mantendo a pasta atual. {erro}")
-    provedor, api_key, modelo = setup_ia(config)
+    try:
+        provedor, api_key, modelo = setup_ia(config)
+    except (RuntimeError, KeyboardInterrupt) as erro:
+        msg_erro(str(erro) or "Configuração do provedor interrompida.")
+        return
     sessao_prompt = criar_sessao_prompt()
     sessao = Sessao()
     contexto = contexto_modulo.ContextoTuxAssist(
         os.path.join(BASE_DIR, "tuxassist_context.json"), pasta_inicial, session_home=session_home
     )
-    raiz_salva = config.get("raiz_projeto")
-    try:
-        raiz_projeto = validar_diretorio_trabalho(raiz_salva) if isinstance(raiz_salva, str) and raiz_salva else detectar_raiz_projeto(pasta_inicial)
-    except (OSError, ValueError):
-        raiz_projeto = detectar_raiz_projeto(pasta_inicial)
-    if raiz_projeto == TERMUX_HOME:
-        raiz_projeto = detectar_raiz_projeto(pasta_inicial)
-        if raiz_projeto == TERMUX_HOME:
-            raiz_projeto = validar_diretorio_trabalho(BASE_DIR)
+    estado_config_anterior = (
+        config.get("diretorio_trabalho"),
+        config.get("raiz_projeto"),
+        list(config.get("raizes_autorizadas", [])) if isinstance(config.get("raizes_autorizadas"), list) else config.get("raizes_autorizadas"),
+    )
+    raiz_projeto, raizes_autorizadas = reconciliar_projeto_inicial(
+        pasta_inicial, config, session_home=session_home
+    )
+    config_precisa_limpeza = (
+        config.get("diretorio_trabalho") != estado_config_anterior[0]
+        or config.get("raiz_projeto") != estado_config_anterior[1]
+        or config.get("raizes_autorizadas") != estado_config_anterior[2]
+        or (isinstance(pasta_salva, str) and pasta_salva and os.path.realpath(os.path.expanduser(pasta_salva)) != pasta_inicial)
+    )
+    if config_precisa_limpeza:
+        salvar_config(config)
     contexto.definir_projeto(raiz_projeto)
-    raizes_config = config.get("raizes_autorizadas", [])
-    if not isinstance(raizes_config, list):
-        raizes_config = []
-    raizes_base = [r for r in (raiz_projeto, pasta_inicial) if r not in {session_home, TERMUX_HOME}]
-    raizes_persistidas = [
-        validar_diretorio_trabalho(r) for r in raizes_config
-        if isinstance(r, str) and os.path.isdir(os.path.expanduser(r))
-        and os.path.realpath(os.path.expanduser(r)) != TERMUX_HOME
-    ]
-    raizes_autorizadas = list(dict.fromkeys(
-        raizes_base + raizes_persistidas
-    ))
     contexto.definir_raizes_autorizadas(raizes_autorizadas)
+    contexto.definir_escopo_tarefa("", [])
     configurar_raizes_caminho(raizes_autorizadas)
     configurar_session_home(session_home)
     sessao.contexto = contexto
@@ -1970,7 +4489,7 @@ async def main():
     permissao_salva = config.get("nivel_permissao", "media")
     sessao.permissao = permissao_salva if permissao_salva in PERMISSOES else "restrita"
 
-    os.system("clear")
+    clear()
     banner(provedor, modelo, session_home)
 
     console.print(f"[{CINZA}]Conectando ao servidor MCP e preparando ferramentas...[/]")
@@ -2038,67 +4557,23 @@ async def main():
                 sessao.turnos = 0
                 sessao.tokens = 0
 
-            async def trocar_diretorio(nova_pasta, autorizar_raiz=False):
-                nova_pasta = validar_diretorio_trabalho(nova_pasta)
-                argumentos_diretorio = {
-                    "pasta": nova_pasta,
-                    "adicionar_raiz": autorizar_raiz,
-                    "definir_projeto": autorizar_raiz,
-                }
-                acao_diretorio = classificar_acao("definir_diretorio", argumentos_diretorio)
-                if (precisa_confirmacao(sessao.permissao, acao_diretorio)
-                        and not autorizar_acao("definir_diretorio", argumentos_diretorio, acao_diretorio, sessao)):
-                    raise PermissionError("Navegação cancelada pela política de permissões.")
-                resposta = await session.call_tool(
-                    "definir_diretorio", arguments=argumentos_diretorio
+            def notificar_mudanca_diretorio(nova_pasta):
+                evento = (
+                    f"[Estado atualizado] Diretório de trabalho alterado para {nova_pasta}. "
+                    "Preserve o contexto da tarefa."
                 )
-                texto_resposta = texto_da_ferramenta(resposta)
-                if getattr(resposta, "isError", False) or texto_resposta.startswith("Erro"):
-                    raise RuntimeError(texto_resposta)
-                verificacao = await session.call_tool("executar_comando", arguments={"comando": "pwd"})
-                caminho_confirmado = texto_da_ferramenta(verificacao).strip()
-                if (getattr(verificacao, "isError", False) or caminho_confirmado.startswith("Erro")
-                        or os.path.realpath(caminho_confirmado) != nova_pasta):
-                    raise RuntimeError(f"A navegação não foi confirmada por pwd. Retorno: {caminho_confirmado}")
-                os.chdir(nova_pasta)
-                if os.path.realpath(os.getcwd()) != nova_pasta:
-                    raise RuntimeError(f"O processo local não confirmou o diretório: {os.getcwd()}")
-                config["diretorio_trabalho"] = nova_pasta
-                if autorizar_raiz:
-                    contexto.definir_projeto(nova_pasta)
-                    config["raiz_projeto"] = nova_pasta
-                    raizes_config = config.get("raizes_autorizadas", [])
-                    if not isinstance(raizes_config, list):
-                        raizes_config = []
-                    config["raizes_autorizadas"] = list(dict.fromkeys(raizes_config + [nova_pasta]))
-                    contexto.definir_raizes_autorizadas(config["raizes_autorizadas"])
-                    configurar_raizes_caminho(config["raizes_autorizadas"])
-                salvar_config(config)
-                contexto.definir_cwd(nova_pasta)
-                contexto.registrar_operacao("definir_diretorio", f"Diretório de trabalho: {nova_pasta}")
-                evento = f"[Estado atualizado] Diretório de trabalho alterado para {nova_pasta}. Preserve o contexto da tarefa."
-                historico_gemini.append(types.Content(role="user", parts=[types.Part.from_text(text=evento)]))
-                historico_gemini.append(types.Content(role="model", parts=[types.Part.from_text(text="Entendido; vou usar esse diretório nas próximas operações.")]))
+                historico_gemini.append(
+                    types.Content(role="user", parts=[types.Part.from_text(text=evento)])
+                )
+                historico_gemini.append(
+                    types.Content(role="model", parts=[types.Part.from_text(
+                        text="Entendido; vou usar esse diretório nas próximas operações."
+                    )])
+                )
                 mensagens_openai.extend([
                     {"role": "user", "content": evento},
                     {"role": "assistant", "content": "Entendido; vou usar esse diretório nas próximas operações."},
                 ])
-                return nova_pasta
-
-            async def autorizar_leitura_temporaria_da_pasta_atual():
-                """Concede leitura apenas nesta sessão quando o usuário pediu análise da pasta atual."""
-                atual = os.path.realpath(os.getcwd())
-                if not pasta_pode_receber_autorizacao_temporaria(atual):
-                    return False
-                args = {"pasta": atual, "adicionar_raiz": True, "somente_leitura": True}
-                resultado = await session.call_tool("definir_diretorio", arguments=args)
-                texto = texto_da_ferramenta(resultado)
-                if getattr(resultado, "isError", False) or not texto.startswith("CWD:"):
-                    raise PermissionError(texto or "A ferramenta não confirmou a autorização temporária de leitura.")
-                if atual not in RAIZES_CAMINHO_AUTORIZADAS:
-                    configurar_raizes_caminho(RAIZES_CAMINHO_AUTORIZADAS + [atual])
-                contexto.adicionar_raiz_temporaria_leitura(atual)
-                return True
 
             print("\a", end="")
             console.print(f"[{VERDE_OK}]✔[/] Conectado via [bold]{escape(provedor.upper())}[/] "
@@ -2111,11 +4586,59 @@ async def main():
                     console.print(f"\n[{LARANJA}]✻[/] Desligando o TuxAssist... Falou!")
                     break
 
+                colagem_multilinha = bool(
+                    getattr(sessao_prompt, "_tux_ultima_entrada_colada", False)
+                )
                 texto_cmd = user_input.strip()
                 cmd = texto_cmd.lower()
 
                 if not texto_cmd:
                     continue
+
+                estado_externo = contexto_modulo.carregar_estado_projeto_compartilhado(contexto.caminho)
+                cwd_externo = estado_externo.get("cwd")
+                if cwd_externo and os.path.realpath(cwd_externo) != os.path.realpath(os.getcwd()):
+                    raizes_externas = estado_externo.get("raizes_autorizadas", [])
+                    if any(caminho_esta_dentro(cwd_externo, raiz) for raiz in raizes_externas):
+                        try:
+                            await trocar_diretorio_sincronizado(
+                                session, cwd_externo, contexto=contexto, config=config, sessao=sessao,
+                                autorizar_raiz=True, definir_projeto=(estado_externo.get("projeto") == cwd_externo),
+                                confirmar_permissao=False,
+                            )
+                            projeto_externo = estado_externo.get("projeto")
+                            if projeto_externo and os.path.isdir(projeto_externo):
+                                projeto_externo = os.path.realpath(projeto_externo)
+                                if contexto.estado.get("projeto") != projeto_externo:
+                                    args_projeto = {
+                                        "pasta": projeto_externo,
+                                        "adicionar_raiz": not any(caminho_esta_dentro(projeto_externo, raiz) for raiz in RAIZES_CAMINHO_AUTORIZADAS),
+                                        "definir_projeto": True,
+                                        "alterar_cwd": False,
+                                    }
+                                    retorno_projeto = await _chamar_definir_diretorio(session, args_projeto)
+                                    if not re.search(rf"(?m)^PROJECT_ROOT:\s*{re.escape(projeto_externo)}\s*$", retorno_projeto):
+                                        raise RuntimeError(f"MCP não confirmou PROJECT_ROOT compartilhado: {retorno_projeto}")
+                                    raizes = list(RAIZES_CAMINHO_AUTORIZADAS)
+                                    if not any(caminho_esta_dentro(projeto_externo, raiz) for raiz in raizes):
+                                        raizes.append(projeto_externo)
+                                    configurar_raizes_caminho(raizes)
+                                    contexto.definir_raizes_autorizadas(RAIZES_CAMINHO_AUTORIZADAS)
+                                    contexto.definir_projeto(projeto_externo)
+                                    config["raizes_autorizadas"] = list(RAIZES_CAMINHO_AUTORIZADAS)
+                                    config["raiz_projeto"] = projeto_externo
+                                    salvar_config(config)
+                        except (OSError, ValueError, PermissionError, RuntimeError) as erro_contexto:
+                            msg_sistema(f"Workspace compartilhado não aplicado; mantive o diretório autorizado atual. {erro_contexto}")
+                    else:
+                        msg_sistema("Workspace compartilhado fora das raízes autorizadas; mantive o diretório atual.")
+
+                if colagem_multilinha:
+                    # Texto colado multilinha não deve disparar atalhos locais
+                    # (como !comando, /limpar, cd ou ls). Ele segue integral
+                    # para a IA; user_input permanece intocado.
+                    texto_cmd = "\x00"
+                    cmd = "\x00"
 
                 intencao_diretorio = classificar_intencao_diretorio(texto_cmd)
                 if intencao_diretorio == "encerrar":
@@ -2129,7 +4652,10 @@ async def main():
                         "pai": "..",
                     }[intencao_diretorio]
                     try:
-                        nova_pasta = await trocar_diretorio(destino)
+                        nova_pasta = await trocar_diretorio_sincronizado(
+                            session, destino, contexto=contexto, config=config, sessao=sessao
+                        )
+                        notificar_mudanca_diretorio(nova_pasta)
                         rotulo = {
                             "termux_home": "Home do terminal",
                             "session_home": "Diretório inicial da sessão",
@@ -2143,7 +4669,7 @@ async def main():
 
                 if cmd in ["/limpar", "limpar", "/clear", "clear"]:
                     resetar_conversa()
-                    os.system("clear")
+                    clear()
                     banner(provedor, modelo, session_home)
                     msg_sucesso("Conversa limpa — memória zerada")
                     console.print()
@@ -2166,13 +4692,20 @@ async def main():
                         try:
                             caminho_pasta = pedido_navegacao
                             try:
-                                nova_pasta = await trocar_diretorio(caminho_pasta)
+                                nova_pasta = await trocar_diretorio_sincronizado(
+                                    session, caminho_pasta, contexto=contexto,
+                                    config=config, sessao=sessao,
+                                )
                             except ValueError:
                                 # Frases naturais podem terminar o caminho com ponto final.
                                 caminho_sem_ponto = caminho_pasta.rstrip(".")
                                 if caminho_sem_ponto == caminho_pasta:
                                     raise
-                                nova_pasta = await trocar_diretorio(caminho_sem_ponto)
+                                nova_pasta = await trocar_diretorio_sincronizado(
+                                    session, caminho_sem_ponto, contexto=contexto,
+                                    config=config, sessao=sessao,
+                                )
+                            notificar_mudanca_diretorio(nova_pasta)
                             msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
                         except Exception as erro:
                             msg_erro(f"Não foi possível alterar a pasta: {erro}")
@@ -2182,7 +4715,10 @@ async def main():
                 pedido_cd = extrair_cd_direto(texto_cmd)
                 if pedido_cd is not None:
                     try:
-                        nova_pasta = await trocar_diretorio(pedido_cd)
+                        nova_pasta = await trocar_diretorio_sincronizado(
+                            session, pedido_cd, contexto=contexto, config=config, sessao=sessao
+                        )
+                        notificar_mudanca_diretorio(nova_pasta)
                         msg_sucesso(f"Diretório de trabalho alterado: {nova_pasta}")
                     except Exception as erro:
                         msg_erro(f"Não foi possível alterar o diretório: {erro}")
@@ -2199,6 +4735,7 @@ async def main():
                             {"comando": shlex.join(argumentos_ls)},
                             sessao,
                             mostrar_saida=True,
+                            explicito=True,
                         )
                     except KeyboardInterrupt:
                         msg_sistema("Listagem interrompida pelo usuário.")
@@ -2216,7 +4753,7 @@ async def main():
                     if provedor == "gemini":
                         cliente_gemini, config_gemini = preparar_gemini(api_key)
                     resetar_conversa()
-                    os.system("clear")
+                    clear()
                     banner(provedor, modelo, session_home)
                     print("\a", end="")
                     console.print(f"[{VERDE_OK}]✔[/] Trocado para [bold]{escape(provedor.upper())}[/] ([{CINZA}]{escape(modelo)}[/])\n")
@@ -2229,7 +4766,11 @@ async def main():
                         console.print()
                         continue
                     try:
-                        nova_pasta = await trocar_diretorio(argumento_pasta, autorizar_raiz=True)
+                        nova_pasta = await trocar_diretorio_sincronizado(
+                            session, argumento_pasta, contexto=contexto, config=config,
+                            sessao=sessao, autorizar_raiz=True,
+                        )
+                        notificar_mudanca_diretorio(nova_pasta)
                         msg_sucesso(f"Pasta de trabalho definida: {nova_pasta}")
                     except Exception as erro:
                         msg_erro(f"Não foi possível alterar a pasta: {erro}")
@@ -2369,6 +4910,27 @@ async def main():
                             msg_sistema("Cancelado")
                             console.print()
                             continue
+                        if alvo == "nvidia":
+                            from nvidia_auth import normalizar_chave_nvidia, obter_modelos_disponiveis
+                            from nvidia_utils import NvidiaErro
+                            nova = normalizar_chave_nvidia(nova)
+                            try:
+                                modelos_nvidia = await obter_modelos_disponiveis(nova)
+                            except NvidiaErro as exc:
+                                msg_erro(f"Chave NVIDIA não autenticada: {exc}")
+                                console.print()
+                                continue
+                            if not modelos_nvidia:
+                                msg_erro("A NVIDIA não retornou modelos acessíveis e compatíveis para esta chave.")
+                                console.print()
+                                continue
+                            config["nvidia_modelos_disponiveis"] = list(modelos_nvidia)
+                            modelo_nvidia = config.get("nvidia_modelo_selecionado")
+                            if modelo_nvidia not in modelos_nvidia:
+                                modelo_nvidia = selecionar_melhor_modelo_nvidia(modelos_nvidia)
+                                config["nvidia_modelo_selecionado"] = modelo_nvidia
+                            if alvo == provedor:
+                                modelo = modelo_nvidia
                         if guardar_chave(config, alvo, nova):
                             msg_sucesso(f"Chave {alvo.capitalize()} salva com criptografia ({cofre.mascarar(nova)})")
                         else:
@@ -2416,8 +4978,9 @@ async def main():
                         console.print()
                     continue
 
-                if cmd.startswith("/") and " " not in cmd:
-                    msg_erro(f"Comando desconhecido: {cmd} — digite /help")
+                primeiro_token_cmd = cmd.split(maxsplit=1)[0]
+                if primeiro_token_cmd.startswith("/") and "/" not in primeiro_token_cmd[1:]:
+                    msg_erro(f"Comando desconhecido: {primeiro_token_cmd} — digite /help")
                     console.print()
                     continue
 
@@ -2427,7 +4990,7 @@ async def main():
                             session, "executar_comando",
                             {"comando": texto_cmd[1:].strip()}, sessao,
                             mostrar_saida=True,
-
+                            explicito=True,
                         )
                     except KeyboardInterrupt:
                         msg_sistema("Interrompido")
@@ -2439,16 +5002,89 @@ async def main():
                     console.print()
                     continue
 
-                if pedido_de_diagnostico_visual(user_input, bool(contexto.estado.get("arquivo_ativo"))):
-                    try:
-                        if await autorizar_leitura_temporaria_da_pasta_atual():
-                            msg_sistema(f"Leitura temporária autorizada para análise: {os.getcwd()} (somente leitura; não será salva).")
-                    except Exception as erro:
-                        msg_erro(f"Não consegui autorizar a leitura temporária da pasta: {erro}")
-                        console.print()
-                        continue
+                resetar_evidencias_turno(sessao, os.getcwd())
+                intencao_usuario = classificar_intencao_usuario(user_input)
+                tarefa_ativa = contexto.obter_tarefa_ativa() if hasattr(contexto, "obter_tarefa_ativa") else None
+                retomada = intencao_usuario == "continuacao" and tarefa_ativa is not None
+                sessao.intencao_usuario_turno = (
+                    classificar_intencao_usuario(tarefa_ativa.get("objetivo", "")) if retomada else intencao_usuario
+                )
+                if retomada:
+                    ledger = tarefa_ativa.get("evidencias_turno", {})
+                    if isinstance(ledger, dict):
+                        evidencias_turno = _garantir_evidencias_turno(sessao)
+                        for chave in ("sucessos", "falhas", "arquivos_lidos", "arquivos_listados", "pastas_listadas", "ferramentas", "falhas_recuperadas", "comandos_executados", "testes_executados"):
+                            valor = ledger.get(chave)
+                            if isinstance(valor, type(evidencias_turno.get(chave))):
+                                evidencias_turno[chave] = valor
+                        evidencias_turno["cwd_inicial"] = ledger.get("cwd_inicial") or tarefa_ativa.get("cwd") or os.getcwd()
+                    sessao.evidencias_tarefa_persistidas = True
+                else:
+                    sessao.evidencias_tarefa_persistidas = False
+                arquivo_ativo = bool(contexto.estado.get("arquivo_ativo"))
+                sessao.modo_diagnostico_turno = pedido_de_diagnostico_visual(user_input, arquivo_ativo)
+                sessao.pedido_analise_turno = bool(
+                    sessao.modo_diagnostico_turno or _pedido_relacionado_a_arquivos(user_input) or retomada
+                )
+                escopo_principal, escopos_turno = detectar_escopo_tarefa(
+                    user_input,
+                    cwd=os.getcwd(),
+                    projeto=contexto.estado.get("projeto"),
+                    escopo_anterior=contexto.obter_escopo_tarefa(),
+                )
+                sessao.escopo_turno = escopo_principal
+                if escopo_principal:
+                    contexto.definir_escopo_tarefa(escopo_principal, escopos_turno)
+                try:
+                    pastas_autorizadas = await autorizar_pastas_do_pedido(
+                        session,
+                        user_input,
+                        contexto=contexto,
+                        config=config,
+                        sessao=sessao,
+                        incluir_pasta_atual=bool(sessao.pedido_analise_turno or escopo_principal),
+                    )
+                except Exception as erro:
+                    pastas_autorizadas = []
+                    _registrar_evidencia_turno(
+                        sessao, "definir_diretorio", {"pasta": os.getcwd()},
+                        f"Erro ao autorizar pastas do pedido: {erro}", True, os.getcwd(),
+                    )
+                temporarias_atuais = [
+                    os.path.realpath(r) for r in contexto.raizes_temporarias_leitura
+                ]
+                pastas_temporarias = [
+                    p for p in pastas_autorizadas
+                    if any(caminho_esta_dentro(p, t) for t in temporarias_atuais)
+                ]
+                if pastas_temporarias and sessao.modo_diagnostico_turno:
+                    msg_sistema(
+                        "Leitura temporária autorizada para análise (somente leitura, não persistida): "
+                        + ", ".join(pastas_temporarias)
+                    )
 
-                contexto.registrar_pedido(user_input)
+                if retomada:
+                    objetivo_original = tarefa_ativa.get("objetivo") or contexto.estado.get("tarefa", "")
+                    contexto.atualizar_tarefa(status="em_execucao", interrupcao="")
+                    contexto.definir_escopo_tarefa(
+                        tarefa_ativa.get("escopo") or tarefa_ativa.get("cwd") or os.getcwd(),
+                        [tarefa_ativa.get("escopo") or tarefa_ativa.get("cwd") or os.getcwd()],
+                    )
+                    contexto_prompt_retoma = (
+                        f"\n\nRETOMADA EXPLÍCITA DA TAREFA {tarefa_ativa.get('id', '')}: {objetivo_original}\n"
+                        "Continue do estado e evidências persistidos, preserve os erros registrados e execute somente etapas pendentes."
+                    )
+                    user_input_modelo = user_input + contexto_prompt_retoma
+                else:
+                    user_input_modelo = user_input
+                    if sessao.pedido_analise_turno and hasattr(contexto, "iniciar_tarefa"):
+                        contexto.iniciar_tarefa(
+                            user_input, projeto=contexto.estado.get("projeto"), cwd=os.getcwd(),
+                            escopo=escopo_principal,
+                        )
+                    contexto.registrar_pedido(user_input)
+                n_conversa_sessao = len(conversa_sessao)
+                turnos_antes = sessao.turnos
                 conversa_sessao.append({
                     "role": "user", "content": user_input, "turno": sessao.turnos + 1,
                 })
@@ -2458,17 +5094,20 @@ async def main():
                 n_openai = len(mensagens_openai)
                 sessao.turnos += 1
                 sessao.tokens += len(user_input) // 4
-                arquivo_ativo = bool(contexto.estado.get("arquivo_ativo"))
-                sessao.modo_diagnostico_turno = pedido_de_diagnostico_visual(user_input, arquivo_ativo)
                 duracao = 0.0
                 # Texto enviado ao modelo: mantém o original e acrescenta dicas NLU
                 # quando há erros de digitação/abreviações.
-                mensagem_usuario = normalizar_texto_usuario(user_input)
+                # Texto colado multilinha segue exatamente como foi colado; não
+                # acrescenta dicas NLU nem altera o conteúdo original.
+                mensagem_usuario = (
+                    user_input_modelo if colagem_multilinha or retomada
+                    else normalizar_texto_usuario(user_input_modelo)
+                )
                 # Histórico do turno anterior (antes de acrescentar a pergunta atual).
                 historico_turno = list(mensagens_openai)
                 modo_auto = sessao.esforco_raciocinio == "auto"
                 if modo_auto:
-                    nivel_auto, modelo_turno, esforco_efetivo = perfil_auto(provedor, user_input)
+                    nivel_auto, modelo_turno, esforco_efetivo = perfil_auto(provedor, user_input, modelo if provedor == "nvidia" else "")
                     sessao.ultimo_nivel_auto = nivel_auto.upper()
                     sessao.ultimo_modelo_auto = modelo_turno
                     sessao.ultimo_esforco_auto = esforco_efetivo
@@ -2485,6 +5124,7 @@ async def main():
 
                 try:
                     with SpinnerPensando() as status:
+                        texto_ja_exibido_live = 0
 
                         if provedor == "gemini":
                             nivel_thinking = esforco_efetivo
@@ -2515,6 +5155,11 @@ async def main():
                             while True:
                                 status.definir()
                                 status.iniciar()
+                                config_turno = config_turno.model_copy(deep=True, update={
+                                    "system_instruction": (
+                                        INSTRUCOES + contexto.prompt() + resumo_evidencias_turno(sessao)
+                                    )
+                                })
 
                                 max_retries_gemini = 4
                                 stream = None
@@ -2540,59 +5185,88 @@ async def main():
                                 texto_acumulado = ""
                                 fcs = []
                                 partes_chamada_modelo = []
+                                motivo_fim = None
+                                motivo_bloqueio = None
 
                                 if stream:
                                     primeiro_token = True
                                     live_render = None
+                                    try:
+                                        async for chunk in stream:
+                                            feedback = getattr(chunk, "prompt_feedback", None)
+                                            if feedback and getattr(feedback, "block_reason", None):
+                                                motivo_bloqueio = feedback.block_reason
+                                            pedaco = chunk.text or ""
+                                            if pedaco:
+                                                if primeiro_token:
+                                                    status.parar()
+                                                    primeiro_token = False
 
-                                    async for chunk in stream:
-                                        pedaco = chunk.text or ""
-                                        if pedaco:
-                                            if primeiro_token:
-                                                status.parar()
-                                                primeiro_token = False
+                                                texto_acumulado += pedaco
+                                                status.contar(pedaco)
 
-                                            texto_acumulado += pedaco
-                                            status.contar(pedaco)
-
-                                            if not live_render and not sessao.modo_diagnostico_turno:
-                                                live_render = Live(
-                                                    Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"),
-                                                    refresh_per_second=12,
-                                                    console=console,
-                                                )
-                                                live_render.start()
-                                            elif live_render:
-                                                live_render.update(Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"))
-
-                                        if chunk.function_calls:
-                                            fcs.extend(chunk.function_calls)
-
-                                        # Preserve original Gemini parts: function calls may
-                                        # carry thought_signature required for the next turn.
-                                        for candidate in chunk.candidates or []:
-                                            conteudo = candidate.content
-                                            if not conteudo or not conteudo.parts:
-                                                continue
-                                            for parte in conteudo.parts:
-                                                if parte.function_call:
-                                                    partes_chamada_modelo.append(
-                                                        parte.model_copy(deep=True)
+                                                if not live_render:
+                                                    live_render = Live(
+                                                        Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"),
+                                                        refresh_per_second=12,
+                                                        console=console,
                                                     )
+                                                    live_render.start()
+                                                elif live_render:
+                                                    live_render.update(Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"))
 
-                                    if live_render:
-                                        live_render.stop()
-                                        console.print()
+                                            if chunk.function_calls:
+                                                fcs.extend(chunk.function_calls)
+
+                                            # Preserve original Gemini parts: function calls may
+                                            # carry thought_signature required for the next turn.
+                                            for candidate in chunk.candidates or []:
+                                                if getattr(candidate, "finish_reason", None):
+                                                    motivo_fim = candidate.finish_reason
+                                                conteudo = candidate.content
+                                                if not conteudo or not conteudo.parts:
+                                                    continue
+                                                for parte in conteudo.parts:
+                                                    if parte.function_call:
+                                                        partes_chamada_modelo.append(
+                                                            parte.model_copy(deep=True)
+                                                        )
+                                    finally:
+                                        if live_render:
+                                            live_render.stop()
+                                            console.print()
 
                                 status.parar()
                                 sessao.tokens += len(texto_acumulado) // 4
 
                                 if not fcs:
                                     texto_resp = texto_acumulado
+                                    if live_render:
+                                        texto_ja_exibido_live += len(texto_acumulado)
                                     if texto_acumulado:
                                         historico_gemini.append(
                                             types.Content(role="model", parts=[types.Part.from_text(text=texto_acumulado)])
                                         )
+                                        _, problemas_preliminares = validar_resposta_evidencias(
+                                            texto_acumulado, sessao, pedido_analise=sessao.pedido_analise_turno
+                                        )
+                                        instrucao_recuperacao = preparar_recuperacao_evidencias(
+                                            sessao, texto_acumulado, problemas_preliminares
+                                        )
+                                        if instrucao_recuperacao:
+                                            historico_gemini.append(types.Content(
+                                                role="user", parts=[types.Part.from_text(text=instrucao_recuperacao)]
+                                            ))
+                                            continue
+                                    else:
+                                        aviso_vazio = (
+                                            f"O Gemini bloqueou a solicitação (motivo: {motivo_bloqueio})."
+                                            if motivo_bloqueio else
+                                            f"O Gemini encerrou a resposta sem texto (motivo: {motivo_fim})."
+                                            if motivo_fim else
+                                            "O Gemini não retornou texto nem chamada de ferramenta."
+                                        )
+                                        console.print(f"[{AMBAR}]⚠ {escape(aviso_vazio)}[/]\n")
                                     break
 
                                 rodadas_ferramentas += 1
@@ -2650,8 +5324,12 @@ async def main():
 
                             rodadas_ferramentas = 0
                             while True:
+                                texto_ja_exibido_live = 0
                                 status.definir()
                                 status.iniciar()
+                                mensagens_openai[0]["content"] = (
+                                    INSTRUCOES + contexto.prompt() + resumo_evidencias_turno(sessao)
+                                )
 
                                 texto_acumulado = ""
                                 live_render = None
@@ -2663,7 +5341,7 @@ async def main():
                                         if status.ativo:
                                             status.parar()
                                         texto_acumulado += pedaco
-                                        if not live_render and not sessao.modo_diagnostico_turno:
+                                        if not live_render:
                                             live_render = Live(
                                                 Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"),
                                                 refresh_per_second=12,
@@ -2673,58 +5351,87 @@ async def main():
                                         elif live_render:
                                             live_render.update(Markdown(texto_acumulado, style=LARANJA, code_theme="monokai"))
 
-                                if api_key == "codex_app_server":
-                                    async def executar_tool_codex(nome, argumentos):
-                                        status.definir("Executando")
-                                        status.iniciar()
-                                        try:
-                                            return await executar_ferramenta(
-                                                session, nome, argumentos, sessao, status
-                                            )
-                                        finally:
-                                            status.parar()
+                                try:
+                                    if api_key == "codex_app_server":
+                                        async def executar_tool_codex(nome, argumentos):
+                                            nonlocal live_render, texto_acumulado, texto_ja_exibido_live
+                                            if live_render:
+                                                live_render.stop()
+                                                live_render = None
+                                                console.print()
+                                                texto_ja_exibido_live += len(texto_acumulado)
+                                                texto_acumulado = ""
+                                            status.definir("Executando")
+                                            status.iniciar()
+                                            try:
+                                                return await executar_ferramenta(
+                                                    session, nome, argumentos, sessao, status
+                                                )
+                                            finally:
+                                                status.parar()
 
-                                    instrucoes_codex = (
-                                        INSTRUCOES
-                                        + contexto.prompt()
-                                        + "\n\nPara executar ações, use exclusivamente as ferramentas TuxAssist fornecidas. "
-                                        + "Não use ferramentas internas do Codex para alterar arquivos nem executar comandos; "
-                                        + "as ferramentas TuxAssist aplicam o nível de permissão escolhido pelo usuário."
-                                    )
-                                    texto_resp, tcs = await codex_engine.ENGINE.responder(
-                                        mensagem_usuario,
-                                        modelo_turno,
-                                        esforco_efetivo,
-                                        os.getcwd(),
-                                        instrucoes_codex,
-                                        codex_tools,
-                                        executar_tool_codex,
-                                        historico=historico_turno,
-                                        ao_pedaco=ao_pedaco_callback,
-                                    )
-                                elif provedor == "openai" and modo_auto:
-                                    texto_resp, tcs = await chamar_openai_responses_stream(
-                                        api_key, modelo_turno, mensagens_openai,
-                                        openai_tools, ao_pedaco=ao_pedaco_callback,
-                                        esforco=esforco_efetivo,
-                                    )
-                                else:
-                                    texto_resp, tcs = await chamar_api_stream_com_retry(
-                                        provedor, api_key, modelo_turno, mensagens_openai,
-                                        openai_tools, ao_pedaco=ao_pedaco_callback,
-                                        esforco=esforco_efetivo,
-                                    )
+                                        instrucoes_codex = (
+                                            INSTRUCOES
+                                            + contexto.prompt()
+                                            + resumo_evidencias_turno(sessao)
+                                            + "\n\nPara executar ações, use exclusivamente as ferramentas TuxAssist fornecidas. "
+                                            + "Não use ferramentas internas do Codex para alterar arquivos nem executar comandos; "
+                                            + "as ferramentas TuxAssist aplicam o nível de permissão escolhido pelo usuário."
+                                        )
+                                        texto_resp, tcs = await codex_engine.ENGINE.responder(
+                                            mensagem_usuario,
+                                            modelo_turno,
+                                            esforco_efetivo,
+                                            os.getcwd(),
+                                            instrucoes_codex,
+                                            codex_tools,
+                                            executar_tool_codex,
+                                            historico=historico_turno,
+                                            ao_pedaco=ao_pedaco_callback,
+                                        )
+                                    elif provedor == "openai" and modo_auto:
+                                        texto_resp, tcs = await chamar_openai_responses_stream(
+                                            api_key, modelo_turno, mensagens_openai,
+                                            openai_tools, ao_pedaco=ao_pedaco_callback,
+                                            esforco=esforco_efetivo,
+                                        )
+                                    else:
+                                        texto_resp, tcs, modelo_turno = await chamar_api_stream_com_retry(
+                                            provedor, api_key, modelo_turno, mensagens_openai,
+                                            openai_tools, ao_pedaco=ao_pedaco_callback,
+                                            esforco=esforco_efetivo,
+                                        )
+                                finally:
+                                    if live_render:
+                                        live_render.stop()
+                                        live_render = None
+                                        console.print()
+                                        texto_ja_exibido_live += len(texto_acumulado)
 
-                                if live_render:
-                                    live_render.stop()
-                                    console.print()
-
+                                if provedor == "nvidia":
+                                    modelo = modelo_turno
+                                    if modo_auto:
+                                        sessao.ultimo_modelo_auto = modelo_turno
                                 status.parar()
                                 sessao.tokens += len(texto_resp) // 4
 
                                 if not tcs:
                                     if texto_resp:
                                         mensagens_openai.append({"role": "assistant", "content": texto_resp})
+                                        _, problemas_preliminares = validar_resposta_evidencias(
+                                            texto_resp, sessao, pedido_analise=sessao.pedido_analise_turno
+                                        )
+                                        instrucao_recuperacao = preparar_recuperacao_evidencias(
+                                            sessao, texto_resp, problemas_preliminares
+                                        )
+                                        if instrucao_recuperacao:
+                                            if api_key == "codex_app_server":
+                                                # O servidor Codex mantém a conversa e as chamadas de ferramenta no próprio thread.
+                                                mensagem_usuario = instrucao_recuperacao
+                                                historico_turno = []
+                                            else:
+                                                mensagens_openai.append({"role": "user", "content": instrucao_recuperacao})
+                                            continue
                                     break
 
                                 rodadas_ferramentas += 1
@@ -2756,9 +5463,77 @@ async def main():
                                         "content": texto_resultado,
                                     })
 
+                        texto_resp_bruto = texto_resp
+                        texto_resp, problemas_evidencias = validar_resposta_evidencias(
+                            texto_resp, sessao, pedido_analise=sessao.pedido_analise_turno
+                        )
+                        if texto_resp != texto_resp_bruto:
+                            # A resposta foi substituída pela proteção de evidências; exiba-a inteira.
+                            texto_ja_exibido_live = 0
+                            # Mantém o histórico alinhado à resposta efetivamente entregue.
+                            try:
+                                if provedor == "gemini":
+                                    for indice_hist in range(len(historico_gemini) - 1, -1, -1):
+                                        conteudo_hist = historico_gemini[indice_hist]
+                                        if getattr(conteudo_hist, "role", None) != "model":
+                                            continue
+                                        partes_hist = getattr(conteudo_hist, "parts", None) or []
+                                        if any(getattr(p, "function_call", None) for p in partes_hist):
+                                            continue
+                                        texto_hist = "".join(
+                                            getattr(p, "text", None) or "" for p in partes_hist
+                                        )
+                                        if texto_hist == texto_resp_bruto:
+                                            historico_gemini[indice_hist] = types.Content(
+                                                role="model",
+                                                parts=[types.Part.from_text(text=texto_resp)],
+                                            )
+                                        break
+                                else:
+                                    for mensagem_hist in reversed(mensagens_openai):
+                                        if (mensagem_hist.get("role") == "assistant"
+                                                and mensagem_hist.get("content") == texto_resp_bruto):
+                                            mensagem_hist["content"] = texto_resp
+                                            break
+                            except Exception:
+                                pass
+                        if problemas_evidencias and not sessao.modo_diagnostico_turno:
+                            if getattr(sessao, "_evidencias_resposta_substituida", False):
+                                console.print()
+                                console.print(Panel(
+                                    escape(texto_resp),
+                                    title="VALIDAÇÃO DE EVIDÊNCIAS — resposta substituída",
+                                    border_style=VERMELHO,
+                                    box=box.ROUNDED,
+                                ))
+                            else:
+                                msg_sistema(
+                                    "Validação de evidências: "
+                                    + "; ".join(problemas_evidencias)[:400]
+                                )
+
                         if getattr(sessao, "modo_diagnostico_turno", False):
-                            mostrar_resposta_diagnostica(texto_resp)
+                            restante_diagnostico = (
+                                texto_resp[texto_ja_exibido_live:]
+                                if texto_ja_exibido_live and texto_ja_exibido_live <= len(texto_resp)
+                                else texto_resp
+                            )
+                            if restante_diagnostico.strip():
+                                mostrar_resposta_diagnostica(restante_diagnostico)
                         if texto_resp:
+                            if getattr(sessao, "pedido_analise_turno", False) and hasattr(contexto, "atualizar_tarefa"):
+                                atingiu_limite = bool(re.search(
+                                    r"(?i)excedeu o limite de (?:12 rodadas|chamadas de ferramentas)", texto_resp
+                                ))
+                                if (not problemas_evidencias and not atingiu_limite
+                                        and not getattr(sessao, "_evidencias_resposta_substituida", False)):
+                                    contexto.atualizar_tarefa(status="concluida", interrupcao="")
+                                elif atingiu_limite:
+                                    contexto.atualizar_tarefa(
+                                        status="aguardando_recuperacao", interrupcao="limite de chamadas de ferramenta atingido"
+                                    )
+                                else:
+                                    contexto.atualizar_tarefa(status="aguardando_recuperacao")
                             conversa_sessao.append({
                                 "role": "assistant", "content": texto_resp, "turno": sessao.turnos,
                             })
@@ -2772,13 +5547,67 @@ async def main():
                 except KeyboardInterrupt:
                     del historico_gemini[n_gemini:]
                     del mensagens_openai[n_openai:]
+                    del conversa_sessao[n_conversa_sessao:]
+                    sessao.turnos = turnos_antes
+                    if hasattr(contexto, "atualizar_tarefa"):
+                        contexto.atualizar_tarefa(status="interrompida", interrupcao="solicitada pelo usuário")
                     console.print()
-                    msg_sistema("Operação interrompida pelo usuário.")
+                    msg_sistema("Operação interrompida pelo usuário. O estado foi preservado; use 'continue' para retomar.")
                     console.print()
                 except Exception as e:
                     del historico_gemini[n_gemini:]
                     del mensagens_openai[n_openai:]
-                    mostrar_erro(f"Erro no processamento: {e}")
+                    del conversa_sessao[n_conversa_sessao:]
+                    sessao.turnos = turnos_antes
+                    if hasattr(contexto, "atualizar_tarefa"):
+                        contexto.atualizar_tarefa(status="interrompida", interrupcao=f"falha de execução: {redigir(str(e))}")
+                    mostrar_erro(f"Erro no processamento: {e}. O estado da tarefa foi preservado; use 'continue' para retomar.")
+
+
+# Funções auxiliares assíncronas para descoberta de modelos NVIDIA
+
+
+async def _descoberta_nvidia_api(api_key: str) -> str:
+    """Retorna o modelo preferencial (ou primeiro) realmente acessível, sem fallback estático."""
+    from nvidia_auth import obter_modelos_disponiveis
+    modelos = await obter_modelos_disponiveis(api_key)
+    if not modelos:
+        raise RuntimeError("Nenhum modelo NVIDIA acessível e compatível foi descoberto.")
+    return selecionar_melhor_modelo_nvidia(modelos)
+
+
+async def _descoberta_nvidia_async(api_key: str):
+    return await _descoberta_nvidia_api(api_key)
+
+
+def configurar_nvidia_descoberta_sync(config, mudar_agora=False):
+    """Atualiza e persiste apenas modelos retornados e validados pela API."""
+    from nvidia_auth import normalizar_chave_nvidia, validar_chave_nvidia, obter_modelos_disponiveis
+    from nvidia_utils import NvidiaErro
+    chave = normalizar_chave_nvidia(config.get("nvidia_key", ""))
+    valido, erro = validar_chave_nvidia(chave)
+    if not valido:
+        raise RuntimeError(erro)
+    registrar_segredo(chave)
+    try:
+        modelos = _executar_coro_sync(lambda: obter_modelos_disponiveis(chave))
+    except NvidiaErro as exc:
+        raise RuntimeError(f"Não foi possível autenticar/consultar a NVIDIA: {exc}") from exc
+    except Exception as exc:
+        raise RuntimeError(
+            f"Não foi possível validar/listar os modelos NVIDIA: {redigir(str(exc))}"
+        ) from exc
+    if not modelos:
+        raise RuntimeError("Nenhum modelo NVIDIA acessível foi descoberto.")
+    salvo = config.get("nvidia_modelo_selecionado")
+    modelo = salvo if not mudar_agora and salvo in modelos else selecionar_melhor_modelo_nvidia(modelos)
+    config["nvidia_key"] = chave
+    config["nvidia_modelos_disponiveis"] = modelos
+    config["nvidia_modelo_selecionado"] = modelo
+    config["provedor_atual"] = "nvidia"
+    config["modelo_atual"] = modelo
+    salvar_config(config)
+    return "nvidia", chave, modelo
 
 
 if __name__ == "__main__":

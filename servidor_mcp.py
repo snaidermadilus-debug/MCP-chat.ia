@@ -1,11 +1,25 @@
 from mcp.server.mcpserver import MCPServer
 import os
+import select
 import subprocess
 import socket
 import re
 import threading
 import shlex
-from redacao import redigir_conteudo
+from redacao import comando_menciona_credenciais, redigir_conteudo
+from ferramentas_engenharia import (
+    ContextoServidorMCP,
+    analisar_codigo_impl,
+    corrigir_erros_codigo_impl,
+    criar_backup_projeto_impl,
+    escrever_codigo_impl,
+    executar_compilacao_impl,
+    explorar_projeto_impl,
+    gerenciar_dependencias_impl,
+    modificar_codigo_impl,
+    navegar_codigo_impl,
+    validar_projeto_impl,
+)
 
 _WORKSPACE_LOCK = threading.RLock()
 
@@ -45,7 +59,10 @@ _raizes_padrao = [PROJECT_ROOT, _CWD]
 _raizes_navegacao = {TERMUX_HOME}
 if _SESSION_HOME_CONFIGURADO:
     _raizes_navegacao.add(SESSION_HOME)
-_raizes_padrao = [r for r in _raizes_padrao if r not in _raizes_navegacao]
+_raizes_padrao = [
+    r for r in _raizes_padrao
+    if r != TERMUX_HOME and (r not in _raizes_navegacao or r == PROJECT_ROOT)
+]
 ALLOWED_ROOTS = list(dict.fromkeys(
     _raizes_padrao + [
         os.path.realpath(os.path.expanduser(p)) for p in _roots_env.split(os.pathsep)
@@ -54,6 +71,9 @@ ALLOWED_ROOTS = list(dict.fromkeys(
     ]
 ))
 READ_ONLY_ROOTS = []
+# Raízes com autorização explícita completa (com escrita); prevalecem sobre
+# uma marcação somente leitura de uma raiz ancestral temporária.
+FULL_WRITE_ROOTS = []
 _WORKSPACE = _CWD
 
 
@@ -65,7 +85,7 @@ def _obter_pasta_trabalho() -> str:
 def _caminho_na_pasta_de_trabalho(caminho: str, raiz=None) -> str:
     """Resolve relativo ao CWD e permite o destino só se pertencer a ALLOWED_ROOTS."""
     base = os.path.realpath(raiz or _obter_pasta_trabalho())
-    expandido = os.path.expanduser(caminho)
+    expandido = _expandir_home_terminal(caminho)
     alvo = os.path.realpath(expandido if os.path.isabs(expandido) else os.path.join(base, expandido))
     if not any(_esta_dentro(alvo, autorizado) for autorizado in ALLOWED_ROOTS):
         raise PermissionError("O caminho não está dentro de nenhuma raiz autorizada (ALLOWED_ROOTS).")
@@ -77,6 +97,38 @@ def _esta_dentro(caminho: str, raiz: str) -> bool:
         return os.path.commonpath((os.path.realpath(raiz), os.path.realpath(caminho))) == os.path.realpath(raiz)
     except ValueError:
         return False
+
+
+_RAIZES_SISTEMA_PROIBIDAS = (
+    "/proc", "/sys", "/dev", "/system", "/vendor", "/apex",
+    "/data/system", "/data/misc", "/data/adb",
+)
+
+
+def _caminho_sensivel_sistema(real: str) -> bool:
+    """Bloqueia raiz do sistema, diretórios Android protegidos e dados de outros apps."""
+    try:
+        real = os.path.realpath(real)
+    except (OSError, TypeError, ValueError):
+        return True
+    if real == os.path.realpath(os.sep):
+        return True
+    for proibida in _RAIZES_SISTEMA_PROIBIDAS:
+        alvo = os.path.realpath(proibida)
+        if real == alvo or _esta_dentro(real, alvo):
+            return True
+    if real.startswith("/data/data/"):
+        pacote = real[len("/data/data/"):].split("/", 1)[0]
+        if pacote and pacote != "com.termux":
+            return True
+    return False
+
+
+def _em_raiz_somente_leitura(caminho: str) -> bool:
+    alvo = os.path.realpath(caminho)
+    marca_leitura = any(_esta_dentro(alvo, raiz) for raiz in READ_ONLY_ROOTS)
+    escrita_explicita = any(_esta_dentro(alvo, raiz) for raiz in FULL_WRITE_ROOTS)
+    return marca_leitura and not escrita_explicita
 
 
 def _eh_destino_navegacao(caminho: str) -> bool:
@@ -100,7 +152,7 @@ def _expandir_home_terminal(caminho: str) -> str:
 
 def configurar_espaco(cwd: str, project_root: str, allowed_roots=None, session_home=None, termux_home=None):
     """Configura o estado de diretórios (também usado nos testes)."""
-    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS, SESSION_HOME, TERMUX_HOME
+    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS, FULL_WRITE_ROOTS, SESSION_HOME, TERMUX_HOME
     session_home_explicito = session_home is not None
     cwd = os.path.realpath(os.path.expanduser(cwd))
     project_root = os.path.realpath(os.path.expanduser(project_root))
@@ -108,10 +160,11 @@ def configurar_espaco(cwd: str, project_root: str, allowed_roots=None, session_h
     termux_home = os.path.realpath(os.path.expanduser(termux_home or TERMUX_HOME))
     if not all(os.path.isdir(p) for p in (cwd, project_root, session_home, termux_home)):
         raise ValueError("CWD, PROJECT_ROOT, SESSION_HOME e TERMUX_HOME precisam ser diretórios existentes.")
-    # Quando SESSION_HOME foi explicitado, não promova essa pasta a raiz de arquivos.
+    # Quando SESSION_HOME foi explicitado, não promova essa pasta a raiz de arquivos,
+    # exceto quando ela mesma for o PROJECT_ROOT informado.
     raizes = [r for r in (project_root, cwd) if r != termux_home]
     if session_home_explicito:
-        raizes = [r for r in raizes if r != session_home]
+        raizes = [r for r in raizes if r != session_home or r == project_root]
     raizes.extend(
         os.path.realpath(os.path.expanduser(r)) for r in (allowed_roots or [])
         if os.path.isdir(os.path.expanduser(r))
@@ -125,6 +178,7 @@ def configurar_espaco(cwd: str, project_root: str, allowed_roots=None, session_h
         TERMUX_HOME = termux_home
         ALLOWED_ROOTS = list(dict.fromkeys(raizes))
         READ_ONLY_ROOTS = []
+        FULL_WRITE_ROOTS = []
 
 
 def _arquivo_com_credenciais(caminho: str) -> bool:
@@ -139,7 +193,7 @@ def _arquivo_com_credenciais(caminho: str) -> bool:
         ".netrc", ".npmrc", ".pypirc", ".git-credentials", "auth.json", "chatgpt_auth.json",
         "credentials.json", "token.json", "tokens.json", "cookies.sqlite",
         "cofre.py", "tuxassist_config.json", "tuxassist_context.json",
-        "tuxassist_web_config.json", "tuxassist_chaves.enc",
+        "tuxassist_web_config.json", "tuxassist_project_state.json", "tuxassist_chaves.enc",
     }:
         return True
     if nome.startswith(("secret.", "secrets.", "credential.", "credentials.")):
@@ -147,13 +201,121 @@ def _arquivo_com_credenciais(caminho: str) -> bool:
     return os.path.splitext(nome)[1] in {".enc", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"} or bool(re.fullmatch(r"id_(?:rsa|dsa|ecdsa|ed25519)", nome))
 
 
+def _comando_toca_credenciais(comando: str, cwd: str) -> bool:
+    """Detecta referências a caminhos/nomes de credenciais em comandos de shell."""
+    if comando_menciona_credenciais(comando):
+        return True
+    try:
+        lexer = shlex.shlex(comando, posix=True, punctuation_chars=";&|<>()")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return True
+    for token in tokens:
+        if not token or token in (";", "&&", "||", "|", ">", ">>", "<", "<<", "(", ")", "&"):
+            continue
+        candidatos = [token]
+        if "=" in token and not token.startswith(("http://", "https://")):
+            candidatos.append(token.split("=", 1)[1])
+        for candidato in candidatos:
+            candidato = candidato.strip().strip("'\"")
+            if not candidato:
+                continue
+            expandido = _expandir_home_terminal(candidato)
+            expandido = os.path.expandvars(os.path.expanduser(expandido))
+            if not os.path.isabs(expandido):
+                expandido = os.path.join(cwd, expandido)
+            real = os.path.realpath(expandido)
+            if _arquivo_com_credenciais(expandido) or _arquivo_com_credenciais(real):
+                return True
+    return False
+
+
+_OPERADORES_COMANDO = {"&", "&&", "|", "||", ";", "<", ">", ">>", "<<", "(",")"}
+_CAMINHOS_DEV_SEGUROS = frozenset(
+    os.path.realpath(p) for p in ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty")
+)
+
+
+def _avaliar_caminho_comando(candidato: str, cwd: str) -> bool:
+    candidato = str(candidato or "").strip().strip("\"'")
+    if not candidato or "://" in candidato:
+        return False
+    expandido = _expandir_home_terminal(candidato)
+    expandido = os.path.expandvars(os.path.expanduser(expandido))
+    base = os.path.realpath(cwd or _obter_pasta_trabalho())
+    absoluto = expandido if os.path.isabs(expandido) else os.path.join(base, expandido)
+    real = os.path.realpath(absoluto)
+    if real in _CAMINHOS_DEV_SEGUROS:
+        return False
+    return not any(_esta_dentro(real, raiz) for raiz in ALLOWED_ROOTS)
+
+
+def _comando_acessa_fora_das_raizes(comando: str, cwd: str) -> bool:
+    """Impede que o shell leia/grave caminhos fora de ALLOWED_ROOTS (inclui .. e symlinks)."""
+    try:
+        lexer = shlex.shlex(comando, posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return True
+    if not tokens:
+        return False
+    for token in tokens[1:]:
+        if not token or token in _OPERADORES_COMANDO or token.isdigit():
+            continue
+        if all(caractere in ";&|<>" for caractere in token):
+            continue
+        candidatos = []
+        if token.startswith("-"):
+            if "=" in token:
+                candidatos.append(token.split("=", 1)[1])
+            else:
+                continue
+        elif "=" in token and not token.startswith(("/", "~", ".")):
+            esquerda, direita = token.split("=", 1)
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", esquerda):
+                candidatos.append(direita)
+            else:
+                candidatos.append(token)
+        else:
+            candidatos.append(token)
+        for candidato in candidatos:
+            if not candidato or "://" in candidato:
+                continue
+            expandido = _expandir_home_terminal(candidato)
+            existe = os.path.lexists(
+                expandido if os.path.isabs(expandido) else os.path.join(cwd, expandido)
+            )
+            caminho_like = (
+                candidato in (".", "..")
+                or candidato.startswith(("./", "../", "~", "$HOME", "${HOME}"))
+                or "/" in candidato
+                or existe
+            )
+            if not caminho_like:
+                continue
+            prefixo = re.split(r"[*?\[\]]", candidato, maxsplit=1)[0] or "."
+            if _avaliar_caminho_comando(prefixo, cwd):
+                return True
+    # Caminhos absolutos ou com '..' embutidos em strings/argumentos de código.
+    for correspondencia in re.finditer(
+        r"(?<![A-Za-z0-9_:/])(?:(?:\.\.?/)+[^\s\"'`;&|<>()]+|"
+        r"(?:~|\$HOME|\$\{HOME\})?/[A-Za-z0-9._@%+=-]+(?:/[A-Za-z0-9._@%+=-]+)*)",
+        comando,
+    ):
+        if _avaliar_caminho_comando(correspondencia.group(0), cwd):
+            return True
+    return False
+
+
 mcp = MCPServer("TuxServer")
 
 @mcp.tool()
 def definir_diretorio(pasta: str, adicionar_raiz: bool = False, definir_projeto: bool = False,
-                      somente_leitura: bool = False) -> str:
+                      somente_leitura: bool = False, alterar_cwd: bool = True) -> str:
     """Define CWD; adicionar_raiz só é usado após seleção explícita do usuário no cliente."""
-    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS
+    global _WORKSPACE, CWD, PROJECT_ROOT, ALLOWED_ROOTS, READ_ONLY_ROOTS, FULL_WRITE_ROOTS
     try:
         cwd = _obter_pasta_trabalho()
         expandido = _expandir_home_terminal(pasta)
@@ -167,26 +329,44 @@ def definir_diretorio(pasta: str, adicionar_raiz: bool = False, definir_projeto:
             return "Erro: TERMUX_HOME é permitido somente para navegação; não pode ser adicionado a ALLOWED_ROOTS."
         if adicionar_raiz and os.path.abspath(caminho) == os.path.abspath(os.sep):
             return "Erro: a raiz do sistema não pode ser autorizada como pasta de trabalho."
+        if adicionar_raiz and _esta_dentro(TERMUX_HOME, caminho):
+            return "Erro: pastas ancestrais do TERMUX_HOME não podem ser adicionadas a ALLOWED_ROOTS."
+        if adicionar_raiz and _arquivo_com_credenciais(caminho):
+            return f"Erro: pasta sensível/privada não pode ser adicionada a ALLOWED_ROOTS: '{caminho}'."
+        if adicionar_raiz and _caminho_sensivel_sistema(caminho):
+            return f"Erro: pasta sensível do sistema não pode ser adicionada a ALLOWED_ROOTS: '{caminho}'."
         if somente_leitura and not adicionar_raiz:
             return "Erro: autorização somente leitura exige adicionar_raiz=True."
         dentro_raiz_autorizada = any(_esta_dentro(caminho, raiz) for raiz in ALLOWED_ROOTS)
         destino_navegacao = _eh_destino_navegacao(caminho)
         if not adicionar_raiz and not dentro_raiz_autorizada and not destino_navegacao:
             return f"Erro: pasta fora das raízes autorizadas: '{caminho}'."
+        if definir_projeto and not adicionar_raiz and not dentro_raiz_autorizada:
+            return f"Erro: definir_projeto exige uma raiz já autorizada ou adicionar_raiz=True: '{caminho}'."
         with _WORKSPACE_LOCK:
-            _WORKSPACE = caminho
-            CWD = caminho
             if adicionar_raiz:
                 ALLOWED_ROOTS.append(caminho)
                 ALLOWED_ROOTS[:] = list(dict.fromkeys(ALLOWED_ROOTS))
                 if somente_leitura:
-                    READ_ONLY_ROOTS.append(caminho)
-                    READ_ONLY_ROOTS[:] = list(dict.fromkeys(READ_ONLY_ROOTS))
+                    # Não rebaixa uma pasta que já possui autorização completa.
+                    if not any(_esta_dentro(caminho, r) for r in FULL_WRITE_ROOTS):
+                        READ_ONLY_ROOTS.append(caminho)
+                        READ_ONLY_ROOTS[:] = list(dict.fromkeys(READ_ONLY_ROOTS))
+                else:
+                    # Autorização explícita completa prevalece sobre marcações
+                    # somente leitura da própria pasta ou de subpastas cobertas.
+                    FULL_WRITE_ROOTS.append(caminho)
+                    FULL_WRITE_ROOTS[:] = list(dict.fromkeys(FULL_WRITE_ROOTS))
+                    READ_ONLY_ROOTS[:] = [
+                        r for r in READ_ONLY_ROOTS
+                        if not _esta_dentro(r, caminho)
+                    ]
+            if alterar_cwd:
+                _WORKSPACE = caminho
+                CWD = caminho
             if definir_projeto:
                 PROJECT_ROOT = caminho
-                if caminho not in ALLOWED_ROOTS:
-                    ALLOWED_ROOTS.append(caminho)
-        return f"CWD: {caminho}\nSESSION_HOME: {SESSION_HOME}\nPROJECT_ROOT: {PROJECT_ROOT}\nALLOWED_ROOTS: {', '.join(ALLOWED_ROOTS)}"
+        return f"CWD: {CWD}\nSESSION_HOME: {SESSION_HOME}\nPROJECT_ROOT: {PROJECT_ROOT}\nALLOWED_ROOTS: {', '.join(ALLOWED_ROOTS)}"
     except Exception as erro:
         return f"Erro ao definir pasta de trabalho: {erro}"
 
@@ -247,13 +427,10 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
                 if not d.startswith('.') and d not in ('__pycache__', 'node_modules', 'venv', '.git', '.cache', 'build', 'dist')
             ]
 
-            # Calcula a profundidade atual relativa à pasta base
+            # Calcula a profundidade atual relativa à pasta base.
+            # A raiz tem profundidade 0; suas entradas diretas têm profundidade 1.
             rel_raiz = os.path.relpath(raiz, caminho_abs)
             profundidade = 0 if rel_raiz == "." else len(rel_raiz.split(os.sep))
-
-            if profundidade >= profundidade_maxima:
-                diretorios.clear()
-                continue
 
             # Registra subdiretórios visíveis
             for d in sorted(diretorios):
@@ -269,12 +446,14 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
             # Registra arquivos
             for f in sorted(arquivos):
                 if not f.startswith('.'):
+                    caminho_f = os.path.join(raiz, f)
+                    if _arquivo_com_credenciais(caminho_f):
+                        continue
                     if len(resultado) >= limite_itens:
                         truncado = True
                         break
                     contagem_arqs += 1
                     rel_path = os.path.join(rel_raiz, f) if rel_raiz != "." else f
-                    caminho_f = os.path.join(raiz, f)
                     try:
                         tamanho = os.path.getsize(caminho_f)
                         if tamanho < 1024:
@@ -288,8 +467,23 @@ def listar_arquivos(pasta: str = ".", profundidade_maxima: int = 3) -> str:
                     resultado.append(f"[ARQ]  {rel_path}{tam_str}")
             if truncado:
                 break
+            # As entradas listadas acima têm profundidade <= profundidade_maxima
+            # (pasta atual = profundidade; filhos = profundidade + 1). Só desce
+            # se ainda houver espaço para listar o próximo nível.
+            if profundidade + 1 >= profundidade_maxima:
+                diretorios.clear()
 
         if not resultado:
+            try:
+                possui_itens_brutos = bool(os.listdir(caminho_abs))
+            except OSError:
+                possui_itens_brutos = False
+            if possui_itens_brutos:
+                return (
+                    f"A pasta '{pasta}' existe, mas nenhum item visível pôde ser listado "
+                    "(itens ocultos, pastas ignoradas ou arquivos de credenciais bloqueados).\n"
+                    f"Caminho absoluto: '{caminho_abs}'"
+                )
             return (
                 f"A pasta '{pasta}' REALMENTE EXISTE, mas está totalmente vazia (0 arquivos, 0 subpastas).\n"
                 f"Caminho absoluto: '{caminho_abs}'"
@@ -391,14 +585,17 @@ def procurar_arquivos(nome_ou_padrao: str, pasta: str = ".") -> str:
         if not os.path.exists(caminho_abs):
             return f"Erro: Diretório de busca '{pasta}' não existe (CWD: {cwd})."
 
-        termo = nome_ou_padrao.lower()
+        termo = str(nome_ou_padrao or "").strip().lower()
+        if not termo:
+            return "Erro: O termo de busca não pode ficar vazio."
         encontrados = []
+        aviso_interrupcao = ""
 
         entradas_visitadas = 0
         for raiz, diretorios, arquivos in os.walk(caminho_abs):
             diretorios[:] = [
                 d for d in diretorios
-                if not d.startswith('.') and d not in ('node_modules', '__pycache__', '.git', '.cache')
+                if not d.startswith('.') and d not in ('node_modules', '__pycache__', '.git', '.cache', 'build', 'dist')
             ]
             rel_raiz = os.path.relpath(raiz, caminho_abs)
             profundidade = 0 if rel_raiz == "." else len(rel_raiz.split(os.sep))
@@ -414,26 +611,34 @@ def procurar_arquivos(nome_ou_padrao: str, pasta: str = ".") -> str:
                         interrupcao = True
                         break
             if interrupcao:
-                encontrados.append("... (busca interrompida ao atingir o limite de resultados)")
+                aviso_interrupcao = "... (busca interrompida ao atingir o limite de resultados)"
                 break
             for f in arquivos:
+                if f.startswith('.'):
+                    continue
+                caminho_f = os.path.join(raiz, f)
+                if _arquivo_com_credenciais(caminho_f):
+                    continue
                 if termo in f.lower():
-                    rel = os.path.relpath(os.path.join(raiz, f), caminho_abs)
+                    rel = os.path.relpath(caminho_f, caminho_abs)
                     encontrados.append(f"[ARQ]  {rel}")
                     if len(encontrados) >= 60:
                         interrupcao = True
                         break
 
             if interrupcao or entradas_visitadas >= 10000:
-                encontrados.append("... (busca interrompida ao atingir o limite de resultados ou entradas)")
+                aviso_interrupcao = "... (busca interrompida ao atingir o limite de resultados ou entradas)"
                 break
 
         if not encontrados:
             return f"Nenhum arquivo ou pasta correspondente a '{nome_ou_padrao}' foi encontrado em '{pasta}'."
 
+        linhas_resultado = sorted(encontrados)
+        if aviso_interrupcao:
+            linhas_resultado.append(aviso_interrupcao)
         return (
             f"Resultados para '{nome_ou_padrao}' em '{pasta}' (CWD: {cwd} | PROJECT_ROOT: {PROJECT_ROOT}):\n"
-            + "\n".join(sorted(encontrados))
+            + "\n".join(linhas_resultado)
         )
     except Exception as e:
         return f"Erro ao procurar arquivos: {e}"
@@ -451,7 +656,7 @@ def executar_comando(comando: str) -> str:
             return definir_diretorio(destino)
         cwd = _obter_pasta_trabalho()
         cwd_dentro_raiz = any(_esta_dentro(cwd, raiz) for raiz in ALLOWED_ROOTS)
-        cwd_somente_leitura = any(_esta_dentro(cwd, raiz) for raiz in READ_ONLY_ROOTS)
+        cwd_somente_leitura = _em_raiz_somente_leitura(cwd)
         if cwd_somente_leitura:
             if partes == ["pwd"]:
                 return cwd
@@ -460,9 +665,6 @@ def executar_comando(comando: str) -> str:
                     return "\n".join(sorted(nome for nome in os.listdir(cwd) if not nome.startswith(".")))
                 except OSError as erro:
                     return f"Erro ao listar diretório somente leitura: {erro}"
-            if partes and partes[0] == "cd" and len(partes) <= 2:
-                destino = _expandir_home_terminal(partes[1] if len(partes) == 2 else "")
-                return definir_diretorio(destino)
             return "Erro: Comando bloqueado: esta pasta foi autorizada somente para leitura e análise."
         if _eh_destino_navegacao(cwd) and not cwd_dentro_raiz:
             if partes == ["pwd"]:
@@ -474,11 +676,15 @@ def executar_comando(comando: str) -> str:
                     return f"Erro ao listar Home de navegação: {erro}"
             return ("Erro: Comando bloqueado no Home de navegação: somente pwd, ls simples e cd são permitidos. "
                     "Volte para um diretório autorizado para ler ou alterar arquivos.")
+        if _comando_toca_credenciais(comando, cwd):
+            return "Erro: Comando bloqueado: o comando referencia caminho de credenciais ou material privado."
+        if _comando_acessa_fora_das_raizes(comando, cwd):
+            return "Erro: Comando bloqueado: o comando referencia caminho fora das raízes autorizadas (ALLOWED_ROOTS)."
         resultado = subprocess.run(
             comando, shell=True, capture_output=True, text=True, timeout=25,
             cwd=cwd,
         )
-        saida = (resultado.stdout or "") + (resultado.stderr or "")
+        saida = redigir_conteudo((resultado.stdout or "") + (resultado.stderr or ""))
         if len(saida) > 200_000:
             saida = saida[:200_000] + "\n... [saída truncada em 200.000 caracteres]"
         ret_code = resultado.returncode
@@ -507,13 +713,230 @@ def comando_remoto_esp32(comando: str) -> str:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(5)
             s.connect((ip_esp32, porta))
-            s.recv(1024)
-            s.sendall((comando + "\n").encode('utf-8'))
-            resposta = s.recv(4096).decode('utf-8')
+            if select.select([s], [], [], 0.15)[0]:
+                try:
+                    s.recv(1024)
+                except OSError:
+                    pass
+            s.sendall((comando + "\n").encode("utf-8"))
+            chunks = []
+            total = 0
+            primeiro = s.recv(4096)
+            if primeiro:
+                chunks.append(primeiro)
+                total += len(primeiro)
+                while total < 65536 and select.select([s], [], [], 0.2)[0]:
+                    bloco = s.recv(4096)
+                    if not bloco:
+                        break
+                    chunks.append(bloco)
+                    total += len(bloco)
+            resposta = b"".join(chunks).decode("utf-8", errors="replace")
         return resposta.strip()
     
     except Exception as e:
         return f"Falha ao conectar no ESP32: {e}"
+
+
+def _verificar_escrita_permitida(caminho_abs: str) -> None:
+    """Garante que o destino de escrita pertence a ALLOWED_ROOTS, não é somente leitura nem credencial."""
+    alvo = os.path.realpath(caminho_abs)
+    if not any(_esta_dentro(alvo, raiz) for raiz in ALLOWED_ROOTS):
+        raise PermissionError("Escrita bloqueada: caminho fora das raízes autorizadas (ALLOWED_ROOTS).")
+    if _em_raiz_somente_leitura(alvo):
+        raise PermissionError("Escrita bloqueada: esta pasta foi autorizada somente para leitura.")
+    if _arquivo_com_credenciais(alvo):
+        raise PermissionError("Escrita bloqueada: não é permitido sobrescrever arquivos de credenciais ou configuração sensível.")
+
+
+_CONTEXTO_ENGENHARIA = ContextoServidorMCP(
+    obter_cwd=_obter_pasta_trabalho,
+    obter_project_root=lambda: PROJECT_ROOT,
+    resolver_leitura=_caminho_na_pasta_de_trabalho,
+    verificar_escrita=_verificar_escrita_permitida,
+    eh_credencial=_arquivo_com_credenciais,
+    esta_dentro=_esta_dentro,
+    obter_allowed_roots=lambda: ALLOWED_ROOTS,
+    obter_read_only_roots=lambda: READ_ONLY_ROOTS,
+    obter_writable_roots=lambda: FULL_WRITE_ROOTS,
+)
+
+
+@mcp.tool()
+def explorar_projeto(
+    pasta: str = ".",
+    profundidade_maxima: int = 5,
+    limite_arquivos: int = 300,
+    incluir_ocultos: bool = False,
+    incluir_ignorados: list[str] | None = None,
+) -> str:
+    """Explora recursivamente a estrutura do projeto, identificando árvore, arquivos principais, extensões e linguagens."""
+    return explorar_projeto_impl(
+        _CONTEXTO_ENGENHARIA,
+        pasta=pasta,
+        profundidade_maxima=profundidade_maxima,
+        limite_arquivos=limite_arquivos,
+        incluir_ocultos=incluir_ocultos,
+        incluir_ignorados=incluir_ignorados,
+    )
+
+
+@mcp.tool()
+def analisar_codigo(
+    alvo: str = ".",
+    limite_arquivos: int = 30,
+    max_linhas_arquivo: int = 3000,
+) -> str:
+    """Analisa código-fonte (arquivo ou projeto): funções, classes, imports, bugs, duplicações, funções incompletas e arquitetura."""
+    return analisar_codigo_impl(
+        _CONTEXTO_ENGENHARIA,
+        alvo=alvo,
+        limite_arquivos=limite_arquivos,
+        max_linhas_arquivo=max_linhas_arquivo,
+    )
+
+
+@mcp.tool()
+def escrever_codigo(
+    arquivo: str,
+    conteudo: str,
+    linguagem: str = "",
+    sobrescrever: bool = False,
+    criar_pastas: bool = True,
+) -> str:
+    """Cria ou escreve arquivos de código (Python, JS, TS, HTML, CSS, C/C++, Arduino, JSON, etc.) com validação de sintaxe."""
+    return escrever_codigo_impl(
+        _CONTEXTO_ENGENHARIA,
+        arquivo=arquivo,
+        conteudo=conteudo,
+        linguagem=linguagem,
+        sobrescrever=sobrescrever,
+        criar_pastas=criar_pastas,
+    )
+
+
+@mcp.tool()
+def modificar_codigo(
+    arquivo: str,
+    operacao: str = "substituir",
+    trecho_original: str = "",
+    novo_trecho: str = "",
+    substituir_todas: bool = False,
+) -> str:
+    """Modifica trechos específicos de arquivos existentes (substituir, inserir_antes, inserir_depois, adicionar_fim, remover) verificando o conteúdo original."""
+    return modificar_codigo_impl(
+        _CONTEXTO_ENGENHARIA,
+        arquivo=arquivo,
+        operacao=operacao,
+        trecho_original=trecho_original,
+        novo_trecho=novo_trecho,
+        substituir_todas=substituir_todas,
+    )
+
+
+@mcp.tool()
+def corrigir_erros_codigo(
+    arquivo: str,
+    mensagem_erro: str = "",
+    trecho_original: str = "",
+    novo_trecho: str = "",
+) -> str:
+    """Diagnostica erros de sintaxe/compilação com contexto de linhas e aplica correção localizada verificando o resultado."""
+    return corrigir_erros_codigo_impl(
+        _CONTEXTO_ENGENHARIA,
+        arquivo=arquivo,
+        mensagem_erro=mensagem_erro,
+        trecho_original=trecho_original,
+        novo_trecho=novo_trecho,
+    )
+
+
+@mcp.tool()
+def navegar_codigo(
+    consulta: str,
+    pasta: str = ".",
+    tipo: str = "todos",
+    limite_resultados: int = 60,
+) -> str:
+    """Navega pelo código localizando definições, chamadas, classes, métodos, variáveis, imports e referências com números de linha."""
+    return navegar_codigo_impl(
+        _CONTEXTO_ENGENHARIA,
+        consulta=consulta,
+        pasta=pasta,
+        tipo=tipo,
+        limite_resultados=limite_resultados,
+    )
+
+
+@mcp.tool()
+def executar_compilacao(
+    pasta: str = ".",
+    alvo: str = "",
+    tipo_projeto: str = "auto",
+    timeout_segundos: int = 45,
+) -> str:
+    """Detecta o ambiente (Python, Node, JS, TS, C/C++, Arduino, ESP32, Makefile) e executa a compilação retornando erros, avisos e código de saída."""
+    return executar_compilacao_impl(
+        _CONTEXTO_ENGENHARIA,
+        pasta=pasta,
+        alvo=alvo,
+        tipo_projeto=tipo_projeto,
+        timeout_segundos=timeout_segundos,
+    )
+
+
+@mcp.tool()
+def gerenciar_dependencias(
+    pasta: str = ".",
+    acao: str = "analisar",
+    gerenciador: str = "auto",
+    pacotes: list[str] | None = None,
+) -> str:
+    """Analisa package.json, requirements.txt, pyproject.toml e platformio.ini; verifica versões, dependências ausentes, sugere ou instala pacotes."""
+    return gerenciar_dependencias_impl(
+        _CONTEXTO_ENGENHARIA,
+        pasta=pasta,
+        acao=acao,
+        gerenciador=gerenciador,
+        pacotes=pacotes,
+    )
+
+
+@mcp.tool()
+def criar_backup_projeto(
+    origem: str = ".",
+    acao: str = "criar",
+    arquivo_backup: str = "",
+    destino_restauracao: str = "",
+    incluir_caches: bool = False,
+) -> str:
+    """Cria backups ZIP com data/hora preservando a estrutura (sem caches/segredos), lista backups existentes ou restaura um backup."""
+    return criar_backup_projeto_impl(
+        _CONTEXTO_ENGENHARIA,
+        origem=origem,
+        acao=acao,
+        arquivo_backup=arquivo_backup,
+        destino_restauracao=destino_restauracao,
+        incluir_caches=incluir_caches,
+    )
+
+
+@mcp.tool()
+def validar_projeto(
+    pasta: str = ".",
+    executar_testes: bool = True,
+    executar_compilacao_check: bool = True,
+    comparar_git: bool = True,
+) -> str:
+    """Valida sintaxe, imports, compilação, testes existentes e diferenças Git após modificações, gerando um relatório final."""
+    return validar_projeto_impl(
+        _CONTEXTO_ENGENHARIA,
+        pasta=pasta,
+        executar_testes=executar_testes,
+        executar_compilacao_check=executar_compilacao_check,
+        comparar_git=comparar_git,
+    )
+
 
 if __name__ == "__main__":
     mcp.run()

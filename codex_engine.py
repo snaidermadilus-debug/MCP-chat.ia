@@ -1,6 +1,7 @@
 """Integra o Codex App Server autenticado pela conta ChatGPT do Codex CLI."""
 import atexit
 import asyncio
+from collections import deque
 import json
 import queue
 import shutil
@@ -44,14 +45,20 @@ class CodexAppServer:
     def __init__(self, executable=None):
         self.executable = executable or shutil.which("codex")
         self.process = None
+        self._initialized = False
         self.messages = queue.Queue()
         self._write_lock = threading.Lock()
         self._request_lock = threading.RLock()
+        self._async_lock = None
+        self._async_lock_loop = None
         self._next_id = 1
         self.thread_id = None
+        self._thread_instructions = None
         self.account = None
         self.models = []
         self._reader = None
+        self._stderr_reader = None
+        self._stderr_lines = deque(maxlen=20)
 
     def _read_stdout(self):
         try:
@@ -63,42 +70,72 @@ class CodexAppServer:
         finally:
             self.messages.put({"_eof": True})
 
+    def _read_stderr(self):
+        try:
+            if not self.process or not self.process.stderr:
+                return
+            for line in self.process.stderr:
+                texto = line.strip()
+                if texto:
+                    self._stderr_lines.append(texto)
+        except OSError:
+            pass
+
+    def _get_async_lock(self):
+        loop = asyncio.get_running_loop()
+        if self._async_lock is None or self._async_lock_loop is not loop:
+            self._async_lock = asyncio.Lock()
+            self._async_lock_loop = loop
+        return self._async_lock
+
     def _start_process(self):
-        if self.process and self.process.poll() is None:
+        if self.process and self.process.poll() is None and self._initialized:
             return
+        if self.process and self.process.poll() is None:
+            self.fechar()
         if not self.executable:
             raise CodexEngineError(
                 "Não encontrei o Codex CLI. Instale o Codex no Termux e execute `codex login` primeiro."
             )
+        self._initialized = False
         try:
             self.messages = queue.Queue()
+            self._stderr_lines.clear()
             self.process = subprocess.Popen(
                 [self.executable, "app-server", "--listen", "stdio://"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 bufsize=1,
             )
         except OSError as exc:
+            self.process = None
             raise CodexEngineError(f"Não consegui iniciar o Codex App Server: {exc}") from exc
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
-        self._send({
-            "method": "initialize",
-            "id": 0,
-            "params": {
-                "clientInfo": {
-                    "name": "tuxassist",
-                    "title": "TuxAssist",
-                    "version": "2.8.0",
+        self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stderr_reader.start()
+        try:
+            self._send({
+                "method": "initialize",
+                "id": 0,
+                "params": {
+                    "clientInfo": {
+                        "name": "tuxassist",
+                        "title": "TuxAssist",
+                        "version": "2.8.0",
+                    },
+                    "capabilities": {"experimentalApi": True},
                 },
-                "capabilities": {"experimentalApi": True},
-            },
-        })
-        self._wait_for_id(0, timeout=30)
-        self._send({"method": "initialized", "params": {}})
+            })
+            self._wait_for_id(0, timeout=30)
+            self._send({"method": "initialized", "params": {}})
+            self._initialized = True
+        except Exception:
+            self.fechar()
+            raise
 
     def _send(self, payload):
         if not self.process or self.process.poll() is not None:
@@ -116,7 +153,9 @@ class CodexAppServer:
         except queue.Empty as exc:
             raise CodexEngineError("O Codex App Server demorou demais para responder.") from exc
         if message.get("_eof"):
-            raise CodexEngineError("O Codex App Server encerrou a conexão inesperadamente.")
+            detalhe = " | ".join(list(self._stderr_lines)[-3:])
+            sufixo = f" ({detalhe})" if detalhe else ""
+            raise CodexEngineError(f"O Codex App Server encerrou a conexão inesperadamente{sufixo}.")
         return message
 
     def _wait_for_id(self, request_id, timeout=60):
@@ -261,6 +300,7 @@ class CodexAppServer:
 
     def nova_conversa(self):
         self.thread_id = None
+        self._thread_instructions = None
 
     def _iniciar_thread(self, modelo, cwd, instrucoes, ferramentas):
         result = self._request("thread/start", {
@@ -277,19 +317,22 @@ class CodexAppServer:
         if not thread.get("id"):
             raise CodexEngineError("O Codex não retornou um identificador de conversa.")
         self.thread_id = thread["id"]
+        self._thread_instructions = instrucoes
 
     async def responder(self, texto, modelo, esforco, cwd, instrucoes, ferramentas, executar_ferramenta, ao_pedaco=None, historico=None):
-        with self._request_lock:
-            self._start_process()
+        async with self._get_async_lock():
+            await asyncio.to_thread(self._start_process)
             if not self.account:
-                info = self._request("account/read", {"refreshToken": True})
+                info = await asyncio.to_thread(self._request, "account/read", {"refreshToken": True})
                 self.account = info.get("account") or {}
+            if self._thread_instructions is not None and self._thread_instructions != instrucoes:
+                self.thread_id = None
             if not self.thread_id:
-                self._iniciar_thread(modelo, cwd, instrucoes, ferramentas)
+                await asyncio.to_thread(self._iniciar_thread, modelo, cwd, instrucoes, ferramentas)
             request_id = self._next_id
             self._next_id += 1
             texto_entrada = formatar_historico_para_input(historico) + texto
-            self._send({
+            await asyncio.to_thread(self._send, {
                 "method": "turn/start",
                 "id": request_id,
                 "params": {
@@ -303,6 +346,7 @@ class CodexAppServer:
             })
             deadline = time.monotonic() + 120
             ack = False
+            pendentes = []
             while not ack:
                 if time.monotonic() >= deadline:
                     raise CodexEngineError("O Codex App Server demorou demais para confirmar o pedido.")
@@ -311,10 +355,15 @@ class CodexAppServer:
                     if message.get("error"):
                         raise CodexEngineError(message["error"].get("message") or str(message["error"]))
                     ack = True
+                else:
+                    pendentes.append(message)
             deadline = time.monotonic() + 900
             texto_final = ""
             while time.monotonic() < deadline:
-                message = await asyncio.to_thread(self._get_message, max(0.05, deadline - time.monotonic()))
+                if pendentes:
+                    message = pendentes.pop(0)
+                else:
+                    message = await asyncio.to_thread(self._get_message, max(0.05, deadline - time.monotonic()))
                 method = message.get("method")
                 params = message.get("params") or {}
                 if method == "item/agentMessage/delta":
@@ -356,6 +405,7 @@ class CodexAppServer:
     def fechar(self):
         process = self.process
         self.process = None
+        self._initialized = False
         if process and process.poll() is None:
             try:
                 process.terminate()

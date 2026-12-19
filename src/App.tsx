@@ -1,13 +1,36 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { ArrowUp, Bot, LoaderCircle, Plus, Wrench } from 'lucide-react';
+import { ArrowUp, Bot, LoaderCircle, Plus, Square } from 'lucide-react';
 
+type Provider = 'gemini' | 'nvidia';
 type Message = { role: 'user' | 'model'; text: string; tools?: string[]; routing?: string };
-type ModelOption = { id: string; label: string };
-type Health = { ok: boolean; configured: boolean; tools: string[]; models: ModelOption[]; defaultModel: string; defaultMode?: string; workspace: string };
+type ModelOption = { id: string; label: string; provider?: Provider };
+type ProviderStatus = { configured: boolean; label: string };
+type Health = {
+  ok: boolean;
+  configured: boolean;
+  providers?: Record<Provider, ProviderStatus>;
+  defaultProvider?: Provider;
+  tools: string[];
+  models: ModelOption[];
+  defaultModel: string;
+  defaultMode?: string;
+  nvidiaDiscoveryError?: string;
+  workspace: string;
+};
 const STORAGE_KEY = 'tuxassist:conversation:v1';
 const SESSION_KEY = 'tuxassist:session:v1';
 const MODEL_KEY = 'tuxassist:model:v1';
+const PROVIDER_KEY = 'tuxassist:provider:v1';
 const FALLBACK_MODEL = 'auto';
+
+function readProvider(): Provider {
+  try {
+    const saved = localStorage.getItem(PROVIDER_KEY);
+    return saved === 'nvidia' ? 'nvidia' : 'gemini';
+  } catch {
+    return 'gemini';
+  }
+}
 
 function readModel(): string {
   try { return localStorage.getItem(MODEL_KEY) || FALLBACK_MODEL; } catch { return FALLBACK_MODEL; }
@@ -47,18 +70,34 @@ function readSessionId(): string {
   return id;
 }
 
+async function parseJsonPayload<T>(response: Response): Promise<T> {
+  const raw = await response.text();
+  if (!raw.trim()) return {} as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(`Resposta inválida do servidor (HTTP ${response.status}).`);
+  }
+}
+
 export default function App() {
   const [messages, setMessages] = useState<Message[]>(readMessages);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<Provider>(readProvider);
   const [selectedModel, setSelectedModel] = useState(readModel);
   const [workspaceInput, setWorkspaceInput] = useState('');
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [modelsBusy, setModelsBusy] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState('');
   const [error, setError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
   const sessionId = useRef(readSessionId());
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const lastTurnFailedRef = useRef(false);
+
+  useEffect(() => () => chatAbortRef.current?.abort(), []);
 
   useEffect(() => {
     fetch('/api/health')
@@ -69,8 +108,13 @@ export default function App() {
       .then((data) => {
         setHealth(data);
         setWorkspaceInput(data.workspace);
+        const savedProvider = readProvider();
+        const nextProvider: Provider = savedProvider === 'nvidia' ? 'nvidia' : (data.defaultProvider || 'gemini');
+        setSelectedProvider(nextProvider);
+        try { localStorage.setItem(PROVIDER_KEY, nextProvider); } catch { /* Storage is optional. */ }
         const saved = readModel();
-        const valid = saved === 'auto' || data.models.some(({ id }) => id === saved);
+        const providerModels = data.models.filter((item) => (item.provider || 'gemini') === nextProvider);
+        const valid = saved === 'auto' || providerModels.some(({ id }) => id === saved);
         const nextModel = valid ? saved : (data.defaultMode || 'auto');
         setSelectedModel(nextModel);
         try { localStorage.setItem(MODEL_KEY, nextModel); } catch { /* Storage is optional. */ }
@@ -93,6 +137,10 @@ export default function App() {
   }, [messages, loading]);
 
   function startNewConversation() {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    lastTurnFailedRef.current = false;
+    setLoading(false);
     setMessages([]);
     setInput('');
     setError('');
@@ -101,6 +149,35 @@ export default function App() {
       sessionStorage.removeItem(STORAGE_KEY);
       sessionStorage.setItem(SESSION_KEY, sessionId.current);
     } catch { /* Storage is optional. */ }
+  }
+
+  function changeProvider(provider: Provider) {
+    setSelectedProvider(provider);
+    setSelectedModel('auto');
+    setError('');
+    try {
+      localStorage.setItem(PROVIDER_KEY, provider);
+      localStorage.setItem(MODEL_KEY, 'auto');
+    } catch { /* Storage is optional. */ }
+  }
+
+  async function refreshModels() {
+    if (modelsBusy) return;
+    setModelsBusy(true);
+    setError('');
+    try {
+      const response = await fetch('/api/models/refresh', { method: 'POST' });
+      const payload = await parseJsonPayload<{ models?: ModelOption[]; error?: string }>(response);
+      if (!response.ok || !payload.models) throw new Error(payload.error || 'Não foi possível atualizar os modelos.');
+      setHealth((current) => current ? { ...current, models: payload.models! } : current);
+      if (selectedProvider === 'nvidia' && selectedModel !== 'auto' && !payload.models.some((item) => item.id === selectedModel)) {
+        changeModel('auto');
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Falha ao atualizar modelos NVIDIA.');
+    } finally {
+      setModelsBusy(false);
+    }
   }
 
   function changeModel(model: string) {
@@ -122,7 +199,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path }),
       });
-      const payload = await response.json() as { workspace?: string; error?: string };
+      const payload = await parseJsonPayload<{ workspace?: string; error?: string }>(response);
       if (!response.ok || !payload.workspace) throw new Error(payload.error || 'Não foi possível salvar essa pasta.');
       setWorkspaceInput(payload.workspace);
       setHealth((current) => current ? { ...current, workspace: payload.workspace! } : current);
@@ -138,9 +215,15 @@ export default function App() {
     event.preventDefault();
     const text = input.trim();
     if (!text || loading) return;
-    const retryingLastMessage = messages.at(-1)?.role === 'user' && messages.at(-1)?.text === text;
+    const replacingFailedUserMessage = lastTurnFailedRef.current && messages.at(-1)?.role === 'user';
+    const retryingLastMessage = replacingFailedUserMessage || (messages.at(-1)?.role === 'user' && messages.at(-1)?.text === text);
     const history = retryingLastMessage ? messages.slice(0, -1) : messages;
-    const next = retryingLastMessage ? messages : [...messages, { role: 'user' as const, text }];
+    const next = [...history, { role: 'user' as const, text }];
+    const activeSessionId = sessionId.current;
+    const controller = new AbortController();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = controller;
+    lastTurnFailedRef.current = false;
     setMessages(next);
     setInput('');
     setError('');
@@ -149,14 +232,17 @@ export default function App() {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
-          sessionId: sessionId.current,
+          sessionId: activeSessionId,
           message: text,
+          provider: selectedProvider,
           model: selectedModel,
           history: history.map(({ role, text: messageText }) => ({ role, text: messageText })),
         }),
       });
-      const payload = await response.json() as { text?: string; tools?: string[]; error?: string; workspace?: string; model?: string; effort?: string; complexity?: string; mode?: string };
+      const payload = await parseJsonPayload<{ text?: string; tools?: string[]; error?: string; workspace?: string; model?: string; effort?: string; complexity?: string; mode?: string }>(response);
+      if (controller.signal.aborted || sessionId.current !== activeSessionId) return;
       if (!response.ok) throw new Error(payload.error || 'Erro ao consultar o assistente.');
       if (payload.workspace) {
         setWorkspaceInput(payload.workspace);
@@ -165,13 +251,16 @@ export default function App() {
       const routing = payload.model ? `${payload.mode === 'auto' ? 'AUTO' : 'FIXO'} · ${payload.effort || 'auto'} · ${payload.model}` : undefined;
       setMessages([...next, { role: 'model', text: payload.text || 'Sem resposta.', tools: payload.tools, routing }]);
     } catch (cause) {
+      if ((cause instanceof DOMException && cause.name === 'AbortError') || sessionId.current !== activeSessionId) return;
+      lastTurnFailedRef.current = true;
       const message = cause instanceof Error ? cause.message : 'Falha de comunicação com o backend.';
       setError(/429|quota|resource_exhausted/i.test(message)
         ? `${message} Você pode trocar o modelo no seletor acima e tentar novamente.`
         : message);
       setInput(text);
     } finally {
-      setLoading(false);
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
+      if (sessionId.current === activeSessionId) setLoading(false);
     }
   }
 
@@ -182,16 +271,40 @@ export default function App() {
         <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local · v2.8.0</span></div>
         <button className="new-chat" onClick={startNewConversation} type="button">Nova conversa</button>
         <label className="model-picker">
-          <span>Modelo</span>
-          <select aria-label="Modelo Gemini" value={selectedModel} onChange={(event) => changeModel(event.target.value)}>
-            <option value="auto">AUTO · esforço e modelo</option>
-            {(health?.models || [{ id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite · econômico' }]).map(({ id, label }) => (
-              <option key={id} value={id}>{label}</option>
-            ))}
+          <span>Motor</span>
+          <select
+            aria-label="Motor de IA"
+            value={selectedProvider}
+            onChange={(event) => changeProvider(event.target.value === 'nvidia' ? 'nvidia' : 'gemini')}
+          >
+            <option value="gemini">Gemini (Google)</option>
+            <option value="nvidia">NVIDIA (API Key)</option>
           </select>
         </label>
-        <div className={`connection ${health?.configured ? 'online' : ''}`}>
-          <i />{health?.configured ? 'Gemini conectado' : health ? 'Chave Gemini ausente' : 'Conectando'}
+        <label className="model-picker">
+          <span>Modelo</span>
+          <select aria-label="Modelo de IA" value={selectedModel} onChange={(event) => changeModel(event.target.value)}>
+            <option value="auto">AUTO · esforço e modelo</option>
+            {(health?.models || [{ id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite · econômico', provider: 'gemini' as const }])
+              .filter((item) => (item.provider || 'gemini') === selectedProvider)
+              .map(({ id, label }) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+          </select>
+        </label>
+        {selectedProvider === 'nvidia' && (
+          <button className="new-chat" type="button" onClick={refreshModels} disabled={modelsBusy}>
+            {modelsBusy ? 'Atualizando…' : 'Atualizar modelos'}
+          </button>
+        )}
+        <div className={`connection ${health?.providers?.[selectedProvider]?.configured ?? (selectedProvider === 'gemini' ? health?.configured : false) ? 'online' : ''}`}>
+          <i />{
+            !health
+              ? 'Conectando'
+              : (health.providers?.[selectedProvider]?.configured ?? (selectedProvider === 'gemini' ? health.configured : false))
+                ? `${selectedProvider === 'nvidia' ? 'NVIDIA' : 'Gemini'} conectado`
+                : `Chave ${selectedProvider === 'nvidia' ? 'NVIDIA' : 'Gemini'} ausente`
+          }
         </div>
       </header>
 
@@ -217,13 +330,10 @@ export default function App() {
                   <div className="message-label">{message.role === 'user' ? 'Você' : 'TuxAssist'}</div>
                   <div className="message-text">{message.text}</div>
                   {message.routing && <div className="routing-note">{message.routing}</div>}
-                  {!!message.tools?.length && (
-                    <div className="tool-list"><Wrench size={13} /> Consultou: {message.tools.join(', ')}</div>
-                  )}
                 </div>
               </article>
             ))}
-            {loading && <div className="working"><LoaderCircle size={16} className="spinner" /> Analisando e consultando arquivos…</div>}
+            {loading && <div className="working"><LoaderCircle size={16} className="spinner" /> Preparando a resposta…</div>}
             <div ref={endRef} />
           </div>
         )}
@@ -238,7 +348,10 @@ export default function App() {
               <input
                 id="workspace-path"
                 value={workspaceInput}
-                onChange={(event) => setWorkspaceInput(event.target.value)}
+                onChange={(event) => {
+                  setWorkspaceInput(event.target.value);
+                  if (workspaceNotice) setWorkspaceNotice('');
+                }}
                 placeholder="/data/data/com.termux/files/home"
                 autoComplete="off"
               />
@@ -250,7 +363,11 @@ export default function App() {
           </form>
         </details>
         {error && <div className="error-banner" role="alert">{error}</div>}
-        {health && !health.configured && <div className="setup-note">Configure <code>GEMINI_API_KEY</code> no arquivo <code>.env</code> do servidor.</div>}
+        {health && !(health.providers?.[selectedProvider]?.configured ?? (selectedProvider === 'gemini' ? health.configured : false)) && (
+          <div className="setup-note">
+            Configure <code>{selectedProvider === 'nvidia' ? 'NVIDIA_API_KEY' : 'GEMINI_API_KEY'}</code> no arquivo <code>.env</code> do servidor.
+          </div>
+        )}
         <form className="composer" onSubmit={submit}>
           <textarea
             aria-label="Mensagem para TuxAssist"
@@ -270,7 +387,9 @@ export default function App() {
           />
           <div className="composer-bottom">
             <span><Plus size={14} /> Ferramentas locais somente para leitura</span>
-            <button className="send-button" type="submit" aria-label="Enviar mensagem" disabled={loading || !input.trim()}><ArrowUp size={18} /></button>
+            {loading
+              ? <button className="send-button stop-button" type="button" aria-label="Interromper geração" onClick={() => chatAbortRef.current?.abort()}><Square size={15} /></button>
+              : <button className="send-button" type="submit" aria-label="Enviar mensagem" disabled={!input.trim()}><ArrowUp size={18} /></button>}
           </div>
         </form>
         <p className="footer-caption">A chave da API permanece no backend. Evite enviar segredos nas mensagens.</p>

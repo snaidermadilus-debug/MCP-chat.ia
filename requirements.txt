@@ -3,3 +3,4 @@ mcp>=2.0,<3
 rich>=13.0
 prompt-toolkit>=3.0
 cryptography>=41.0
+pytest>=8.0

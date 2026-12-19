@@ -20,11 +20,28 @@ _ATRIBUICAO_SEM_ASPAS = re.compile(
 )
 _TOKENS = re.compile(
     r"\b(?:AIza[0-9A-Za-z_-]{25,}|sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{16,}|"
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"
+    r"nvapi-[A-Za-z0-9_-]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
+    r"mfa\.[\w-]{80,}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,})\b"
 )
 _CHAVE_PRIVADA = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 )
+_CREDENCIAIS_COMANDO = re.compile(
+    r"(?i)(?:^|[^a-z0-9_])(?:"
+    r"\.env(?:\.[a-z0-9_-]+)?|\.ssh|\.gnupg|\.aws|\.tuxassist|\.git(?:/|\\|\s|$)|"
+    r"tuxassist_(?:config|context|web_config)\.json|tuxassist_chaves\.enc|cofre\.py|"
+    r"auth\.json|chatgpt_auth\.json|credentials?\.json|tokens?\.json|cookies\.sqlite|"
+    r"\.netrc|\.npmrc|\.pypirc|\.git-credentials|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)|secrets?\.|credentials?\."
+    r")"
+)
+
+
+def comando_menciona_credenciais(comando: str) -> bool:
+    """Detecta nomes de arquivos/diretórios sensíveis citados em comandos de shell."""
+    comando_seguro = re.sub(r"(?i)\.env\.(?:example|sample|template)\b", "", str(comando or ""))
+    return bool(_CREDENCIAIS_COMANDO.search(comando_seguro))
 
 
 def redigir_conteudo(texto: str) -> str:

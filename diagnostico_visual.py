@@ -1,6 +1,8 @@
 """Leitura e renderização de diagnósticos estruturados no terminal Rich do TuxAssist."""
 from dataclasses import dataclass
 import re
+import textwrap
+import unicodedata
 
 from rich.console import Console
 from rich.syntax import Syntax
@@ -21,6 +23,42 @@ _CABECALHO = re.compile(
     r"(?:\s*[—–-]\s*(?P<local>.*?))?\s*$",
     re.IGNORECASE,
 )
+_CAMPO = re.compile(
+    r"^\s*(?:[-*•]\s+)?"
+    r"(?:\*\*|__|\*|_)?\s*"
+    r"(?P<rotulo>Tipo|Problema|Descrição|Explicação|Impacto|"
+    r"Solução sugerida(?:/Recomendação)?|Solução(?:/Recomendação)?|Recomendação|"
+    r"Resultado|Testes realizados|Classificação|Arquivo|Linha|"
+    r"Trecho(?:/Evidência)?|Código|Confiança|Método)"
+    r"\s*(?:\*\*|__|\*|_)?\s*:\s*"
+    r"(?:\*\*|__|\*|_)?\s*(?P<valor>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _normalizar_rotulo_campo(rotulo):
+    texto = unicodedata.normalize("NFD", str(rotulo or "").lower())
+    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z]", "", texto)
+
+
+def _rotulo_canonico(rotulo):
+    chave = _normalizar_rotulo_campo(rotulo)
+    if chave in ("trecho", "trechoevidencia", "codigo"):
+        return "trecho"
+    if chave in ("explicacao", "problema", "descricao"):
+        return "explicacao"
+    if chave.startswith("solucao") or chave == "recomendacao":
+        return "solucao"
+    if chave in ("resultado", "testesrealizados"):
+        return "resultado"
+    if chave in ("arquivo", "linha", "impacto", "confianca", "metodo", "tipo", "classificacao"):
+        return chave
+    return chave
+
+
+def _valor_limpo(valor):
+    return str(valor or "").strip().strip("`*_ ").strip()
 @dataclass
 class Diagnostico:
     icone: str
@@ -53,6 +91,8 @@ def extrair_diagnosticos(resposta: str):
             linhas_livres = []
         elif atual:
             if re.match(r"^\s*(?:#{1,6}\s*)?(?:🔴|🟡|🔵|🟢|🔹|⚪)", linha):
+                achados.append(atual)
+                atual = None
                 sufixo.append(linha)
             else:
                 atual.corpo += linha + "\n"
@@ -69,16 +109,31 @@ def extrair_diagnosticos(resposta: str):
 
 
 def _localizar_arquivo_linha(diagnostico: Diagnostico):
-    if diagnostico.local:
-        return diagnostico.local
-    arquivo = re.search(r"(?im)^\s*\*{0,2}(?:arquivo|local)\*{0,2}\s*:\s*(.+)$", diagnostico.corpo)
-    linha = re.search(r"(?im)^\s*\*{0,2}linha\*{0,2}\s*:\s*(\d+)\s*$", diagnostico.corpo)
-    if arquivo and linha:
-        return f"{arquivo.group(1).strip()}:{linha.group(1)}"
+    local = _valor_limpo(diagnostico.local)
+    arquivo = ""
+    linha = ""
+    for trecho in str(diagnostico.corpo or "").splitlines():
+        achado = _CAMPO.match(trecho)
+        if not achado:
+            continue
+        rotulo = _rotulo_canonico(achado.group("rotulo"))
+        valor = _valor_limpo(achado.group("valor"))
+        if rotulo == "arquivo" and not arquivo:
+            arquivo = valor
+        elif rotulo == "linha" and not linha:
+            linha = valor
+    if local and arquivo and not re.search(r":\d", local):
+        return local
+    if local and not arquivo:
+        if linha and ":" not in local and re.fullmatch(r"\d+(?:\s*[–,-]\s*\d+)?", linha):
+            return f"{local}:{linha}"
+        return local
+    if arquivo and linha and re.fullmatch(r"\d+(?:\s*[–,-]\s*\d+)?", linha):
+        return f"{arquivo}:{linha}"
     if arquivo:
-        return arquivo.group(1).strip()
+        return arquivo
     if linha:
-        return f"linha {linha.group(1)}"
+        return f"linha {linha}"
     return "linha não informada"
 
 
@@ -89,12 +144,12 @@ def _renderizar_cartao(console: Console, item: Diagnostico):
     console.print(Text(f"{item.icone} {item.rotulo}", style=estilo))
     loc = Text()
     if local != "linha não informada":
-        parte = re.match(r"^(.*?):(\d+)$", local)
+        parte = re.match(r"^(.*?):(\d+(?:\s*[–,-]\s*\d+)?(?::\d+)?)$", local)
         if parte:
             loc.append("Arquivo: ", style="bold")
-            loc.append(parte.group(1), style=f"bold {cor}")
+            loc.append(parte.group(1).strip(), style=f"bold {cor}")
             console.print(loc)
-            console.print(Text(f"Linha: {parte.group(2)}", style=f"bold {cor}"))
+            console.print(Text(f"Linha: {parte.group(2).strip()}", style=f"bold {cor}"))
         else:
             loc.append("Arquivo: ", style="bold")
             loc.append(local, style=f"bold {cor}")
@@ -107,36 +162,59 @@ def _renderizar_cartao(console: Console, item: Diagnostico):
     capturando = False
     dentro_codigo = False
     for linha in corpo.splitlines():
-        if re.match(r"^\s*\*{0,2}(?:trecho|código|codigo)\*{0,2}\s*:", linha, re.IGNORECASE):
-            capturando = True
-            valor = re.sub(r"^\s*\*{0,2}(?:trecho|código|codigo)\*{0,2}\s*:\s*", "", linha, flags=re.IGNORECASE)
-            if valor.strip():
-                snippet_linhas.append(valor.strip().strip("`"))
-            continue
         if capturando:
             if linha.strip().startswith("```"):
                 dentro_codigo = not dentro_codigo
                 continue
-            if dentro_codigo or linha.startswith(("    ", "\t")):
-                snippet_linhas.append(linha.strip())
+            if dentro_codigo:
+                snippet_linhas.append(linha.rstrip())
                 continue
-        capturando = False
-        campo = re.match(r"^\s*\*{0,2}(Tipo|Problema|Descrição|Explicação|Impacto|Solução sugerida|Solução|Recomendação|Resultado|Testes realizados)\*{0,2}\s*:\s*(.*)$", linha, re.IGNORECASE)
+            if not linha.strip() and not snippet_linhas:
+                continue
+            if linha.startswith(("    ", "\t")):
+                snippet_linhas.append(linha.rstrip())
+                continue
+            if not _CAMPO.match(linha):
+                capturando = False
+        campo = _CAMPO.match(linha)
         if campo:
-            campos.append((campo.group(1).lower(), campo.group(2).strip()))
-        elif linha.strip() and not re.match(r"^\s*(?:Arquivo|Linha)\s*:", linha, re.IGNORECASE):
-            campos.append(("explicação", linha.strip()))
+            rotulo = _rotulo_canonico(campo.group("rotulo"))
+            valor = campo.group("valor").strip()
+            if rotulo == "trecho":
+                capturando = True
+                if valor:
+                    snippet_linhas.append(_valor_limpo(valor))
+                continue
+            capturando = False
+            if rotulo in ("arquivo", "linha", "classificacao"):
+                continue
+            campos.append((rotulo, valor))
+            continue
+        if linha.strip():
+            texto_linha = linha.strip()
+            if campos and campos[-1][0] in ("explicacao", "impacto", "solucao", "resultado", "confianca", "metodo", "tipo"):
+                rotulo_anterior, valor_anterior = campos[-1]
+                campos[-1] = (rotulo_anterior, (valor_anterior + " " + texto_linha).strip())
+            else:
+                campos.append(("explicacao", texto_linha))
     if snippet_linhas:
         console.print(Text("Trecho:", style=f"bold {cor}"))
-        extensao = re.search(r"\.(py|pyw|js|jsx|ts|tsx|json|html|css|sh)(?::\d+)?$", item.local, re.IGNORECASE)
+        extensao = re.search(r"\.(py|pyw|js|jsx|ts|tsx|json|html|css|sh)(?::\d+)?$", local, re.IGNORECASE)
         linguagem = {"py": "python", "pyw": "python", "js": "javascript", "jsx": "javascript", "ts": "typescript", "tsx": "typescript", "json": "json", "html": "html", "css": "css", "sh": "bash"}.get(extensao.group(1).lower(), "text") if extensao else "text"
-        console.print(Syntax("\n".join(snippet_linhas), linguagem, theme="monokai", line_numbers=False, word_wrap=True, padding=(0, 0)))
-    problema = next((v for k, v in campos if k == "problema"), "") or next((v for k, v in campos if k in ("descrição", "explicação", "tipo")), "")
-    solucao = next((v for k, v in campos if k in ("solução sugerida", "solução", "recomendação")), "")
-    resultado = next((v for k, v in campos if k in ("resultado", "testes realizados")), "")
-    impacto = next((v for k, v in campos if k == "impacto"), "")
+        trecho_limpo = textwrap.dedent("\n".join(snippet_linhas)).strip("\n")
+        console.print(Syntax(trecho_limpo, linguagem, theme="monokai", line_numbers=False, word_wrap=True, padding=(0, 0)))
+    tipo = " ".join(v for k, v in campos if k == "tipo" and v)
+    explicacoes = [v for k, v in campos if k == "explicacao" and v]
+    problema = " ".join(explicacoes) if explicacoes else tipo
+    solucao = " ".join(v for k, v in campos if k == "solucao" and v)
+    resultado = " ".join(v for k, v in campos if k == "resultado" and v)
+    impacto = " ".join(v for k, v in campos if k == "impacto" and v)
+    confianca = " ".join(v for k, v in campos if k == "confianca" and v)
+    metodo = " ".join(v for k, v in campos if k == "metodo" and v)
+    if tipo and explicacoes and tipo.lower() not in problema.lower():
+        console.print(Text(f"Tipo: {tipo}", style="dim"))
     if item.icone == "🟢":
-        verificado = resultado or next((v for k, v in campos if k in ("explicação", "descrição", "tipo")), "Verificações informadas como concluídas.")
+        verificado = resultado or problema or "Verificações informadas como concluídas."
         console.print(Text(f"Resultado: {verificado}", style="white"))
     elif problema:
         console.print(Text(f"Problema: {problema}", style="white"))
@@ -144,6 +222,10 @@ def _renderizar_cartao(console: Console, item: Diagnostico):
         console.print(Text(f"Impacto: {impacto}", style="dim"))
     elif resultado:
         console.print(Text(f"Resultado: {resultado}", style="white"))
+    if confianca:
+        console.print(Text(f"Confiança: {confianca}", style="dim"))
+    if metodo:
+        console.print(Text(f"Método: {metodo}", style="dim"))
     if solucao:
         rotulo = "Recomendação" if item.icone == "🟡" else "Solução"
         console.print(Text(f"{rotulo}: {solucao}", style="white"))

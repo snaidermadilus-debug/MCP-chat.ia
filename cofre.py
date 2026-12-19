@@ -2,7 +2,7 @@
 
 Como funciona
 -------------
-* As chaves (gemini, groq, openai) ficam num único arquivo criptografado com Fernet
+* As chaves (gemini, groq, openai, nvidia) ficam num único arquivo criptografado com Fernet
   (AES-128-CBC + HMAC-SHA256, da biblioteca 'cryptography'):  tuxassist_chaves.enc
   (na mesma pasta do chat.py).
 * A chave de criptografia ("chave mestra") fica SEPARADA do cofre, em
@@ -17,6 +17,7 @@ Instalação no Termux:
 """
 import json
 import os
+import tempfile
 import time
 
 try:
@@ -29,7 +30,7 @@ except ImportError:  # o chat.py avisa o usuário via estado "sem_cripto"
     class InvalidToken(Exception):
         pass
 
-PROVEDORES = ("gemini", "groq", "openai")
+PROVEDORES = ("gemini", "groq", "openai", "nvidia")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_CHAVES = os.path.join(BASE_DIR, "tuxassist_chaves.enc")
@@ -49,8 +50,7 @@ def _gravar_privado(caminho, dados: bytes):
     """Grava de forma atômica com permissão 0600."""
     pasta = os.path.dirname(caminho) or "."
     os.makedirs(pasta, mode=0o700, exist_ok=True)
-    tmp = f"{caminho}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(prefix=".tuxassist_cofre.", suffix=".tmp", dir=pasta)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(dados)
@@ -169,11 +169,11 @@ def salvar(provedor, chave):
     if not _CRIPTO:
         raise CofreErro(MSG_SEM_CRIPTO)
 
+    master = _garantir_master()
     chaves, estado = carregar_todas()
     if estado in ("sem_master", "corrompido"):
         _arquivar_invalido(ARQUIVO_CHAVES)  # nunca destrói o cofre antigo
         chaves = {}
-    master = _garantir_master()
     chaves[provedor] = chave
     _gravar_cofre(chaves, master)
 
@@ -214,7 +214,8 @@ def diagnostico():
     for caminho, esperado_dir in ((ARQUIVO_CHAVES, False), (ARQUIVO_MASTER, False), (PASTA_MASTER, True)):
         if os.path.exists(caminho):
             try:
-                if os.stat(caminho).st_mode & 0o077:
+                tipo_ok = os.path.isdir(caminho) if esperado_dir else os.path.isfile(caminho)
+                if not tipo_ok or (os.stat(caminho).st_mode & 0o077):
                     ok = False
             except OSError:
                 ok = False
