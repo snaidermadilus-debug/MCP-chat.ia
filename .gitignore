@@ -30,6 +30,8 @@ tuxassist_web_config.json
 tuxassist_config.json
 tuxassist_context.json
 tuxassist_project_state.json
+tuxassist_historico.json
 tuxassist_chaves.enc
+backups_v280/
 .tuxassist_backups/
 .backup_original/

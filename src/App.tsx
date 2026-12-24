@@ -1,8 +1,15 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { ArrowUp, Bot, LoaderCircle, Plus, Square } from 'lucide-react';
+import { ArrowUp, Bot, Copy, History, LoaderCircle, Plus, Square, Trash2, X } from 'lucide-react';
 
 type Provider = 'gemini' | 'nvidia';
-type Message = { role: 'user' | 'model'; text: string; tools?: string[]; routing?: string };
+type Message = { id?: string; role: 'user' | 'model'; text: string; tools?: string[]; routing?: string; timestamp?: string };
+type HistorySummary = {
+  id: string;
+  titulo: string;
+  atualizada_em: string;
+  total_mensagens: number;
+  ativa?: boolean;
+};
 type ModelOption = { id: string; label: string; provider?: Provider };
 type ProviderStatus = { configured: boolean; label: string };
 type Health = {
@@ -92,6 +99,10 @@ export default function App() {
   const [modelsBusy, setModelsBusy] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState('');
   const [error, setError] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyList, setHistoryList] = useState<HistorySummary[]>([]);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const sessionId = useRef(readSessionId());
   const chatAbortRef = useRef<AbortController | null>(null);
@@ -144,11 +155,110 @@ export default function App() {
     setMessages([]);
     setInput('');
     setError('');
+    setHistoryOpen(false);
     sessionId.current = makeSessionId();
     try {
       sessionStorage.removeItem(STORAGE_KEY);
       sessionStorage.setItem(SESSION_KEY, sessionId.current);
     } catch { /* Storage is optional. */ }
+  }
+
+  async function loadHistoryList() {
+    setHistoryBusy(true);
+    try {
+      const response = await fetch('/api/history');
+      const payload = await parseJsonPayload<{ conversations?: HistorySummary[] }>(response);
+      if (response.ok && Array.isArray(payload.conversations)) {
+        setHistoryList(payload.conversations);
+      }
+    } catch {
+      setError('Não foi possível carregar o histórico de conversas.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  function toggleHistoryPanel() {
+    const nextOpen = !historyOpen;
+    setHistoryOpen(nextOpen);
+    if (nextOpen) void loadHistoryList();
+  }
+
+  async function openHistoryConversation(id: string) {
+    setHistoryBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/history/${encodeURIComponent(id)}/open`, { method: 'POST' });
+      const payload = await parseJsonPayload<{
+        conversation?: {
+          id: string;
+          mensagens?: Array<{ id?: string; role: string; content: string; timestamp?: string }>;
+        };
+        error?: string;
+      }>(response);
+      if (!response.ok || !payload.conversation) {
+        throw new Error(payload.error || 'Não foi possível abrir a conversa.');
+      }
+      const restored: Message[] = (payload.conversation.mensagens || []).map((m) => ({
+        id: m.id,
+        role: m.role === 'user' ? 'user' : 'model',
+        text: m.content || '',
+        timestamp: m.timestamp,
+      }));
+      sessionId.current = payload.conversation.id;
+      try {
+        sessionStorage.setItem(SESSION_KEY, sessionId.current);
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(restored));
+      } catch { /* Storage is optional. */ }
+      setMessages(restored);
+      setHistoryOpen(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Falha ao abrir conversa.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function deleteHistoryConversation(id: string, title: string) {
+    if (!window.confirm(`Confirma a exclusão da conversa "${title}"?`)) return;
+    setHistoryBusy(true);
+    try {
+      const response = await fetch(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error('Falha ao excluir conversa.');
+      if (sessionId.current === id) {
+        startNewConversation();
+      }
+      await loadHistoryList();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Erro ao excluir conversa.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function clearAllHistory() {
+    if (!window.confirm('ATENÇÃO: Todas as conversas salvas serão apagadas permanentemente. Confirmar?')) return;
+    setHistoryBusy(true);
+    try {
+      const response = await fetch('/api/history', { method: 'DELETE' });
+      if (!response.ok) throw new Error('Falha ao limpar histórico.');
+      setHistoryList([]);
+      startNewConversation();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Erro ao limpar histórico.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function copyMessageText(text: string, index: number) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIndex(index);
+      setTimeout(() => setCopiedIndex((cur) => (cur === index ? null : cur)), 1500);
+    } catch {
+      setError('Não foi possível copiar a mensagem para a área de transferência.');
+    }
   }
 
   function changeProvider(provider: Provider) {
@@ -269,6 +379,9 @@ export default function App() {
       <header className="topbar">
         <div className="brand-mark"><Bot size={21} /></div>
         <div className="brand-copy"><strong>TuxAssist</strong><span>Assistente para seu ambiente local · v2.8.0</span></div>
+        <button className="new-chat" onClick={toggleHistoryPanel} type="button">
+          <History size={13} style={{ marginRight: 5, verticalAlign: 'middle' }} />Histórico
+        </button>
         <button className="new-chat" onClick={startNewConversation} type="button">Nova conversa</button>
         <label className="model-picker">
           <span>Motor</span>
@@ -309,6 +422,47 @@ export default function App() {
       </header>
 
       <section className="conversation" aria-live="polite">
+        {historyOpen && (
+          <aside className="history-panel" aria-label="Histórico de conversas">
+            <div className="history-header">
+              <strong>Histórico de conversas</strong>
+              <div className="history-actions">
+                {historyList.length > 0 && (
+                  <button className="history-clear-btn" type="button" onClick={clearAllHistory} disabled={historyBusy}>
+                    Limpar histórico
+                  </button>
+                )}
+                <button className="history-close-btn" type="button" aria-label="Fechar histórico" onClick={() => setHistoryOpen(false)}>
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            {historyBusy ? (
+              <p className="history-empty">Carregando…</p>
+            ) : historyList.length === 0 ? (
+              <p className="history-empty">Nenhuma conversa salva ainda.</p>
+            ) : (
+              <ul className="history-list">
+                {historyList.map((item) => (
+                  <li key={item.id} className={`history-item ${item.id === sessionId.current ? 'active' : ''}`}>
+                    <button className="history-open-btn" type="button" onClick={() => openHistoryConversation(item.id)}>
+                      <span className="history-title">{item.titulo}</span>
+                      <span className="history-meta">{item.total_mensagens} mensagens · {item.atualizada_em.slice(0, 16).replace('T', ' ')}</span>
+                    </button>
+                    <button
+                      className="history-delete-btn"
+                      type="button"
+                      aria-label={`Excluir ${item.titulo}`}
+                      onClick={() => deleteHistoryConversation(item.id, item.titulo)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </aside>
+        )}
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-icon"><Bot size={27} /></div>
@@ -327,7 +481,17 @@ export default function App() {
               <article className={`message ${message.role}`} key={`${index}-${message.role}`}>
                 {message.role === 'model' && <div className="assistant-avatar"><Bot size={16} /></div>}
                 <div className="message-body">
-                  <div className="message-label">{message.role === 'user' ? 'Você' : 'TuxAssist'}</div>
+                  <div className="message-label">
+                    <span>{message.role === 'user' ? 'Você' : 'TuxAssist'}</span>
+                    <button
+                      className="copy-msg-btn"
+                      type="button"
+                      onClick={() => copyMessageText(message.text, index)}
+                      title="Copiar mensagem"
+                    >
+                      <Copy size={12} /> {copiedIndex === index ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
                   <div className="message-text">{message.text}</div>
                   {message.routing && <div className="routing-note">{message.routing}</div>}
                 </div>

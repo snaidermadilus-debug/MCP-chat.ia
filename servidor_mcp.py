@@ -7,6 +7,10 @@ import re
 import threading
 import shlex
 from redacao import comando_menciona_credenciais, redigir_conteudo
+import json
+import web_security
+import web_browser as _web_browser_mod
+import web_search as _web_search_mod
 from ferramentas_engenharia import (
     ContextoServidorMCP,
     analisar_codigo_impl,
@@ -936,6 +940,187 @@ def validar_projeto(
         executar_compilacao_check=executar_compilacao_check,
         comparar_git=comparar_git,
     )
+
+
+def _hosts_lan_autorizados():
+    bruto = os.environ.get("TUXASSIST_LAN_HOSTS", "")
+    hosts = [h.strip() for h in bruto.split(",") if h.strip()]
+    esp = os.environ.get("TUXASSIST_ESP32_HOST", "").strip()
+    if esp:
+        hosts.append(esp)
+    return hosts
+
+
+@mcp.tool()
+def web_search(consulta: str, limite: int = 6) -> str:
+    """Pesquisa na web via Brave (chave opcional), Bing, DuckDuckGo, Wikipedia e API do GitHub; retorna URLs e trechos de fonte."""
+    res = _web_search_mod.web_search(consulta, limite=max(1, min(int(limite or 6), 10)))
+    if not res.get("ok"):
+        return f"Pesquisa web sem resultados para '{consulta}'. Detalhe: {res.get('erro', 'erro desconhecido')}"
+    linhas = [f"Resultados da pesquisa web para '{consulta}' (consultado em {res.get('consultado_em')}):"]
+    for aviso in res.get("erros_provedores", []):
+        linhas.append(f"Aviso de provedor: {aviso}")
+    for i, item in enumerate(res.get("resultados", []), start=1):
+        linhas.append(
+            f"{i}. {item.get('titulo') or '(sem título)'}\n"
+            f"   URL: {item.get('url')}\n"
+            f"   Fonte: {item.get('fonte')} | Confiabilidade: {item.get('confiabilidade')}\n"
+            f"   Trecho: {item.get('trecho')}"
+        )
+    return web_security.isolar_conteudo_nao_confiavel("\n".join(linhas), url="web_search", titulo=consulta)
+
+
+@mcp.tool()
+def web_open(url: str) -> str:
+    """Abre uma URL pública (HTTP/HTTPS), segue redirecionamentos seguros e extrai título, texto, links e tabelas."""
+    res = _web_browser_mod.web_open(url)
+    if not res.get("ok"):
+        return f"Falha ao abrir '{url}': {res.get('erro', 'erro desconhecido')} (HTTP {res.get('status_code', 0)})"
+    partes = [
+        f"URL final: {res.get('url_final')}",
+        f"HTTP: {res.get('status_code')} | Tipo: {res.get('content_type', '')} | Consultado em: {res.get('consultado_em')}",
+        f"Título: {res.get('titulo') or '(sem título)'}",
+    ]
+    if res.get("descricao"):
+        partes.append(f"Descrição: {res['descricao']}")
+    if res.get("data_publicacao"):
+        partes.append(f"Data de publicação: {res['data_publicacao']}")
+    if res.get("motivo_bloqueio"):
+        partes.append(f"Aviso: {res['motivo_bloqueio']}")
+    if res.get("texto"):
+        partes.append("Conteúdo extraído:\n" + str(res["texto"])[:12000])
+    if res.get("tabelas"):
+        partes.append("Tabelas extraídas (amostra):\n" + json.dumps(res["tabelas"][:3], ensure_ascii=False))
+    if res.get("links"):
+        links_fmt = "\n".join(f"- [{lk.get('texto') or 'link'}]({lk.get('url')})" for lk in res["links"][:15])
+        partes.append("Links encontrados:\n" + links_fmt)
+    return web_security.isolar_conteudo_nao_confiavel("\n\n".join(partes), url=res.get("url_final", url), titulo=res.get("titulo", ""))
+
+
+@mcp.tool()
+def web_follow_link(url_atual: str, destino: str) -> str:
+    """Navega para um link (relativo ou absoluto) a partir de uma página já aberta."""
+    res = _web_browser_mod.web_follow_link(url_atual, destino)
+    if not res.get("ok"):
+        return f"Falha ao seguir link '{destino}' a partir de '{url_atual}': {res.get('erro')}"
+    partes = [
+        f"URL final: {res.get('url_final')}",
+        f"HTTP: {res.get('status_code')} | Tipo: {res.get('content_type', '')} | Consultado em: {res.get('consultado_em')}",
+        f"Título: {res.get('titulo') or '(sem título)'}",
+    ]
+    if res.get("descricao"):
+        partes.append(f"Descrição: {res['descricao']}")
+    if res.get("data_publicacao"):
+        partes.append(f"Data de publicação: {res['data_publicacao']}")
+    if res.get("motivo_bloqueio"):
+        partes.append(f"Aviso: {res['motivo_bloqueio']}")
+    if res.get("texto"):
+        partes.append("Conteúdo extraído:\n" + str(res["texto"])[:12000])
+    if res.get("tabelas"):
+        partes.append("Tabelas extraídas (amostra):\n" + json.dumps(res["tabelas"][:3], ensure_ascii=False))
+    if res.get("links"):
+        partes.append("Links encontrados:\n" + "\n".join(
+            f"- [{lk.get('texto') or 'link'}]({lk.get('url')})" for lk in res["links"][:15]
+        ))
+    return web_security.isolar_conteudo_nao_confiavel(
+        "\n\n".join(partes), url=res.get("url_final", url_atual), titulo=res.get("titulo", "")
+    )
+
+
+@mcp.tool()
+def web_fetch_api(
+    url: str,
+    metodo: str = "GET",
+    params: dict[str, str] = {},
+    timeout: float = 12.0,
+) -> str:
+    """Consulta APIs REST públicas (JSON, XML, RSS, Atom) com parâmetros, timeout e proteção SSRF."""
+    metodo_norm = str(metodo or "GET").strip().upper()
+    if metodo_norm not in ("GET", "HEAD"):
+        return "Erro: web_fetch_api permite apenas métodos somente leitura (GET, HEAD)."
+    if not isinstance(params, dict) or len(params) > 40:
+        return "Erro: params deve ser objeto com no máximo 40 itens."
+    try:
+        timeout_norm = min(30.0, max(0.2, float(timeout)))
+    except (TypeError, ValueError, OverflowError):
+        return "Erro: timeout inválido."
+    res = _web_browser_mod.web_fetch_api(
+        url, metodo=metodo_norm, params=params, timeout=timeout_norm
+    )
+    if not res.get("ok"):
+        return f"Falha na API '{url}': {res.get('erro', 'erro desconhecido')} (HTTP {res.get('status_code', 0)})"
+    conteudo = json.dumps(res["dados"], ensure_ascii=False, indent=2) if res.get("dados") is not None else res.get("texto", "")
+    cab = f"API {res.get('url_final')} | HTTP {res.get('status_code')} | Formato: {res.get('formato')} | Consultado em: {res.get('consultado_em')}\n"
+    return web_security.isolar_conteudo_nao_confiavel(cab + conteudo[:15000], url=res.get("url_final", url), titulo="API")
+
+
+@mcp.tool()
+def github_search(consulta: str, limite: int = 5) -> str:
+    """Busca repositórios públicos no GitHub usando a API oficial."""
+    itens, erro = _web_search_mod.buscar_github_repositorios(consulta, limite=max(1, min(int(limite or 5), 10)))
+    if not itens:
+        return f"Nenhum repositório encontrado no GitHub para '{consulta}'. {erro}".strip()
+    linhas = [f"Repositórios GitHub para '{consulta}':"]
+    for i, it in enumerate(itens, start=1):
+        linhas.append(f"{i}. {it['titulo']} — {it['url']}\n   {it['trecho']}")
+    return web_security.isolar_conteudo_nao_confiavel("\n".join(linhas), url="https://api.github.com", titulo=consulta)
+
+
+@mcp.tool()
+def local_network_request(
+    url: str,
+    metodo: str = "GET",
+    headers: dict[str, str] = {},
+    params: dict[str, str] = {},
+    timeout: float = 8.0,
+    corpo: str = "",
+) -> str:
+    """Consulta um host LAN pelo HTTP; leituras são diretas e métodos mutáveis passam pela permissão do TuxAssist."""
+    metodo_norm = str(metodo or "GET").strip().upper()
+    if metodo_norm not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+        return "Erro: método HTTP não suportado."
+    if not isinstance(headers or {}, dict) or not isinstance(params or {}, dict):
+        return "Erro: headers e params devem ser objetos JSON."
+    if len(headers or {}) > 24 or len(params or {}) > 40:
+        return "Erro: excesso de headers ou parâmetros."
+    try:
+        timeout_norm = min(30.0, max(0.2, float(timeout)))
+    except (TypeError, ValueError, OverflowError):
+        return "Erro: timeout inválido."
+    if len(str(corpo or "")) > 100_000:
+        return "Erro: corpo da requisição excede 100 KB."
+    res = _web_browser_mod.local_network_request(
+        url,
+        metodo=metodo_norm,
+        headers=headers or {},
+        params=params or {},
+        timeout=timeout_norm,
+        corpo=corpo if corpo else None,
+        hosts_autorizados=_hosts_lan_autorizados(),
+    )
+    if not res.get("ok"):
+        return f"Falha ao acessar rede local '{url}': {res.get('erro', 'erro desconhecido')} (HTTP {res.get('status_code', 0)})"
+    cab = f"LAN {res.get('url_final')} | HTTP {res.get('status_code')} | Tipo: {res.get('content_type', '')} | Consultado em: {res.get('consultado_em')}\n"
+    if "json" in res:
+        corpo_txt = json.dumps(res["json"], ensure_ascii=False, indent=2)
+    elif "html_extraido" in res:
+        ext = res["html_extraido"]
+        corpo_txt = f"Título: {ext.get('titulo')}\nTexto:\n{ext.get('texto', '')[:10000]}"
+    else:
+        corpo_txt = str(res.get("texto", ""))[:10000]
+    return web_security.isolar_conteudo_nao_confiavel(cab + corpo_txt, url=res.get("url_final", url), titulo="Rede Local")
+
+
+@mcp.tool()
+def local_service_check(host: str, portas: str = "80,443,8080,81,3000") -> str:
+    """Verifica portas HTTP acessíveis em um host autorizado da rede local (ex: 192.168.1.3)."""
+    lista_portas = [int(p.strip()) for p in str(portas or "80,443,8080").split(",") if p.strip().isdigit()]
+    res = _web_browser_mod.local_service_check(
+        host, portas=lista_portas, hosts_autorizados=_hosts_lan_autorizados()
+    )
+    if not res.get("portas"):
+        return f"Verificação bloqueada/inválida para '{host}': {res.get('erro')}"
+    return f"Host {res['host']} (consultado em {res['consultado_em']}): portas={json.dumps(res['portas'])}"
 
 
 if __name__ == "__main__":

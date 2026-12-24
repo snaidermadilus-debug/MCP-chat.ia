@@ -92,6 +92,8 @@ Cliente de terminal
   - `procurar_arquivos`
   - `executar_comando`
   - `comando_remoto_esp32`
+  - `web_search`, `web_open`, `web_follow_link`, `web_fetch_api`, `github_search`
+  - `local_network_request`, `local_service_check`
 - **Navegação persistente** com `cd`, `/pasta`, pedidos em linguagem natural e confirmação por `pwd` antes de atualizar o estado.
 - **Memória operacional entre sessões** em `tuxassist_context.json`: CWD, projeto, SESSION_HOME, arquivo ativo, tarefa recente, operações e pastas listadas. Não guarda transcrição, conteúdo de arquivos nem chaves.
 - **NLU para português informal**: abreviações, gírias e erros de digitação recebem uma dica anexada ao texto original, sem descartar a mensagem do usuário. Pedidos como “não entendi” instruem o modelo a reexplicar o último assunto.
@@ -101,6 +103,9 @@ Cliente de terminal
 - **Diagnóstico visual de código**: quando o pedido é de análise/revisão/depuração, a resposta pode ser renderizada em cartões com ícones (🔴, 🟡, 🔵, 🔹, ⚪, 🟢), arquivo/linha, trecho e recomendação.
 - **Redação de segredos** em leituras, argumentos de ferramentas e mensagens que pareçam conter chaves.
 - **Comando remoto opcional para ESP32** via TCP, habilitado por variáveis de ambiente.
+- **Pesquisa e navegação web no terminal**: Bing e DuckDuckGo públicos, Wikipedia e GitHub; Brave Search só é chamado com `BRAVE_API_KEY` e `TUXASSIST_ALLOW_PAID_WEB_SEARCH=1`.
+- **Acesso HTTP à LAN** para o host mencionado pelo usuário no turno atual ou configurado por `TUXASSIST_LAN_HOSTS` / `TUXASSIST_ESP32_HOST`. GET e HEAD são leituras; métodos mutáveis passam pela confirmação conforme as permissões.
+- **Navegação HTTP no Termux** com extração HTML, JSON, XML/RSS/Atom, links e tabelas. Não executa JavaScript nem exige navegador gráfico.
 - **Histórico de prompt** em `~/.tuxassist/historico_prompt.txt` com permissão `0600`.
 - **Encerramento por comandos ou frases naturais**, como `/exit`, `sair`, “fechar o agente” e “encerrar o programa”.
 
@@ -314,8 +319,10 @@ Definidas em `package.json`:
 
 - **Codex CLI** para a opção `3` do terminal. O binário precisa estar no `PATH` e suportar `codex app-server`; a autenticação é feita com a conta ChatGPT.
 - **`termux-open-url`**, se disponível, é usado para tentar abrir automaticamente as URLs de login no navegador.
-- **ESP32** acessível por TCP na rede local para a ferramenta `comando_remoto_esp32`.
-- **Acesso à internet** para as APIs dos provedores de IA.
+- **ESP32** acessível por TCP para `comando_remoto_esp32`, ou por HTTP para `local_network_request`.
+- **Acesso à internet** para provedores de IA e pesquisa web do cliente de terminal.
+- **Brave Search API** opcional; chamadas só são feitas com `TUXASSIST_ALLOW_PAID_WEB_SEARCH=1`.
+- Hosts LAN persistentes opcionais em `TUXASSIST_LAN_HOSTS` (lista separada por vírgulas) ou `TUXASSIST_ESP32_HOST`.
 
 ## 8. Instalação
 
@@ -586,6 +593,13 @@ O servidor e o Vite escutam apenas em `127.0.0.1`. Não há opção de configura
 - A redação é uma proteção adicional baseada em padrões, não uma garantia absoluta; evite colar segredos no chat.
 
 ## 14. Limitações conhecidas
+
+### Pesquisa e navegação no cliente de terminal
+
+- O navegador usa HTTP(S) e extração local. Páginas que dependem de JavaScript não são renderizadas; não há Playwright/Chromium instalado como requisito no Termux.
+- Bing e DuckDuckGo podem apresentar desafios anti-bot. O mecanismo registra o provedor indisponível e tenta os demais; Brave exige chave e opt-in separado.
+- O acesso LAN requer que o usuário cite o host no pedido atual ou configure `TUXASSIST_LAN_HOSTS` / `TUXASSIST_ESP32_HOST`. Redirecionamentos para outro host LAN exigem autorização na configuração.
+- A interface web Express continua sem pesquisa web; as ferramentas descritas aqui pertencem ao cliente de terminal/MCP.
 
 ### Interface web
 

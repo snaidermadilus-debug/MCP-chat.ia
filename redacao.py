@@ -27,6 +27,13 @@ _TOKENS = re.compile(
 _CHAVE_PRIVADA = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 )
+_POSSIVEL_SEGREDO = re.compile(
+    r"(?i)(?:api[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|"
+    r"refresh[_-]?token|secret[_-]?key|authorization|database[_-]?url|"
+    r"connection[_-]?string|dsn|token|secret|senha|cookie|bearer|"
+    r"AIza|sk-|gsk_|nvapi-|gh[pousr]_|github_pat_|AKIA|mfa\.|"
+    r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY)"
+)
 _CREDENCIAIS_COMANDO = re.compile(
     r"(?i)(?:^|[^a-z0-9_])(?:"
     r"\.env(?:\.[a-z0-9_-]+)?|\.ssh|\.gnupg|\.aws|\.tuxassist|\.git(?:/|\\|\s|$)|"
@@ -46,7 +53,10 @@ def comando_menciona_credenciais(comando: str) -> bool:
 
 def redigir_conteudo(texto: str) -> str:
     """Oculta somente literais associados a campos secretos e tokens conhecidos."""
-    texto = _CHAVE_PRIVADA.sub("[CHAVE PRIVADA REDIGIDA]", str(texto))
+    texto = str(texto)
+    if not _POSSIVEL_SEGREDO.search(texto):
+        return texto
+    texto = _CHAVE_PRIVADA.sub("[CHAVE PRIVADA REDIGIDA]", texto)
     texto = _TOKENS.sub("[SEGREDO REDIGIDO]", texto)
     texto = _ATRIBUICAO_COM_VALOR_CITADO.sub(
         lambda m: f"{m.group('prefix')}{m.group('quote')}[SEGREDO REDIGIDO]{m.group('quote')}",

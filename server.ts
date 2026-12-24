@@ -62,6 +62,7 @@ const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(currentDir, 'dist');
 const workspaceConfigFile = path.join(currentDir, 'tuxassist_web_config.json');
 const sharedProjectStateFile = path.join(currentDir, 'tuxassist_project_state.json');
+const historyStoreFile = path.join(currentDir, 'tuxassist_historico.json');
 // SESSION_HOME: the directory where TuxAssist was initially started
 const sessionHome = path.resolve(process.env.CHAT_ROOT?.trim() || process.cwd());
 let root = sessionHome;
@@ -87,6 +88,137 @@ const preferredNvidiaModel = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 let nvidiaModelsCache: Array<{ id: string; label: string; provider: 'nvidia' }> = [];
 let nvidiaModelsCheckedAt = 0;
 const nvidiaModelsTtlMs = 60_000;
+
+type StoredMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  conversa_id: string;
+  estado: string;
+  turno: number;
+  provedor: string;
+  modelo: string;
+};
+
+type StoredConversation = {
+  id: string;
+  titulo: string;
+  criada_em: string;
+  atualizada_em: string;
+  provedor: string;
+  modelo: string;
+  cwd: string;
+  mensagens: StoredMessage[];
+};
+
+type HistoryStoreData = {
+  versao: number;
+  conversa_ativa_id: string;
+  conversas: StoredConversation[];
+};
+
+function makeConversationTitle(text: string): string {
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const clean = line.trim().replace(/\s+/g, ' ');
+    if (clean) return clean.length > 60 ? `${clean.slice(0, 57)}...` : clean;
+  }
+  return 'Nova conversa';
+}
+
+let historyLockQueue: Promise<void> = Promise.resolve();
+
+function withHistoryLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = historyLockQueue.then(task, task);
+  historyLockQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function readHistoryStore(): Promise<HistoryStoreData> {
+  try {
+    const raw = JSON.parse(await fs.readFile(historyStoreFile, 'utf8')) as Partial<HistoryStoreData>;
+    const conversas = Array.isArray(raw.conversas) ? raw.conversas : [];
+    return {
+      versao: 1,
+      conversa_ativa_id: typeof raw.conversa_ativa_id === 'string' ? raw.conversa_ativa_id : '',
+      conversas,
+    };
+  } catch {
+    return { versao: 1, conversa_ativa_id: '', conversas: [] };
+  }
+}
+
+async function writeHistoryStore(data: HistoryStoreData): Promise<void> {
+  const temporaryFile = `${historyStoreFile}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporaryFile, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    await fs.chmod(temporaryFile, 0o600);
+    await fs.rename(temporaryFile, historyStoreFile);
+  } catch (error) {
+    await fs.unlink(temporaryFile).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function persistHistoryTurn(
+  sessionId: string,
+  userMessage: string,
+  assistantMessage: string,
+  provider: string,
+  model: string,
+): Promise<void> {
+  return withHistoryLock(async () => {
+    const store = await readHistoryStore();
+  const now = new Date().toISOString();
+  let conv = store.conversas.find((item) => item.id === sessionId);
+  if (!conv) {
+    conv = {
+      id: sessionId,
+      titulo: makeConversationTitle(userMessage),
+      criada_em: now,
+      atualizada_em: now,
+      provedor: provider,
+      modelo: model,
+      cwd: root,
+      mensagens: [],
+    };
+    store.conversas.push(conv);
+  }
+  const turno = Math.floor(conv.mensagens.length / 2) + 1;
+  conv.mensagens.push(
+    {
+      id: randomUUID(),
+      role: 'user',
+      content: userMessage,
+      timestamp: now,
+      conversa_id: conv.id,
+      estado: 'enviada',
+      turno,
+      provedor: provider,
+      modelo: model,
+    },
+    {
+      id: randomUUID(),
+      role: 'assistant',
+      content: assistantMessage,
+      timestamp: new Date().toISOString(),
+      conversa_id: conv.id,
+      estado: 'concluida',
+      turno,
+      provedor: provider,
+      modelo: model,
+    },
+  );
+  if (!conv.titulo || conv.titulo === 'Nova conversa') {
+    conv.titulo = makeConversationTitle(userMessage);
+  }
+  conv.atualizada_em = now;
+  conv.provedor = provider;
+  conv.modelo = model;
+  store.conversa_ativa_id = conv.id;
+  await writeHistoryStore(store);
+  });
+}
 
 async function writeSharedProjectState(cwd: string, project: string, allowedRoots: string[]): Promise<void> {
   const state = {
@@ -267,6 +399,16 @@ const openAiToolDeclarations = [
 ];
 
 const systemInstructionText = 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo. [SEGREDO REDIGIDO] significa que somente o valor confidencial foi ocultado intencionalmente: analise o código restante, não invente o valor e nunca peça ao usuário que o revele. Quando uma leitura indicar que há mais conteúdo, solicite a próxima página usando linha_inicio.';
+const conversationalInstructionText = 'Você é o TuxAssist, assistente em português. Responda naturalmente à conversa, ao raciocínio ou à pergunta do usuário sem explorar pastas ou listar arquivos desnecessariamente.';
+
+function webMessageNeedsFileTools(message: string): boolean {
+  const normalized = message.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (/(?:^|\s)(?:~\/|\.{1,2}\/|\/[\w.-]+)/.test(message)) return true;
+  if (/\b[\w.-]+\.(?:py|ts|tsx|js|jsx|json|md|txt|css|html|sh|yml|yaml|toml)\b/i.test(message)) return true;
+  const hasVerb = /\b(?:analis\w*|leia|ler|liste|listar|explor\w*|procur\w*|busqu\w*|buscar|verifiqu\w*|verificar|revis\w*|inspec\w*)\b/.test(normalized);
+  const hasTarget = /\b(?:arquivo|arquivos|pasta|pastas|diretorio|diretorios|projeto|projetos|repositorio|codigo|package\.json|requirements\.txt|tsconfig\.json)\b/.test(normalized);
+  return hasVerb && hasTarget;
+}
 app.disable('x-powered-by');
 // Evita DNS rebinding: o servidor é local e só aceita Host loopback.
 app.use((req: Request, res: Response, next) => {
@@ -606,6 +748,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'Provedor inválido. Escolha Gemini ou NVIDIA.' });
     return;
   }
+  const webNeedsTools = webMessageNeedsFileTools(message);
+  const activeSystemInstruction = webNeedsTools ? systemInstructionText : conversationalInstructionText;
   if (provider === 'nvidia') {
     try { await discoverNvidiaModels(); } catch (error) {
       res.status(503).json({ error: error instanceof Error ? error.message : 'Falha na descoberta de modelos NVIDIA.' }); return;
@@ -631,6 +775,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       : historyAsContents(requestedHistory);
     const contents = trimConversationContents([...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }]);
     conversations.set(sessionId, { contents, updatedAt: Date.now(), model: conversationMode, provider });
+    await persistHistoryTurn(sessionId, message, output, provider, model).catch(() => undefined);
     res.json({ text: output, tools: ['listar_arquivos'], model, provider, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
     return;
   }
@@ -654,6 +799,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     const history = previous?.model === conversationMode && previous?.provider === provider ? previous.contents : historyAsContents(requestedHistory);
     const contents = trimConversationContents([...history, { role: 'user', parts: [{ text: message }] }, { role: 'model', parts: [{ text: output }] }]);
     conversations.set(sessionId, { contents, updatedAt: Date.now(), model: conversationMode, provider });
+    await persistHistoryTurn(sessionId, message, output, provider, model).catch(() => undefined);
     res.json({ text: output, tools: [], model, provider, local: true, workspace, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
     return;
   }
@@ -672,7 +818,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         : { contents: plainHistory, updatedAt: now, model: conversationMode, provider };
       const contents: Content[] = [...state.contents, { role: 'user', parts: [{ text: message }] }];
       const nvidiaMessages: Array<Record<string, unknown>> = [
-        { role: 'system', content: systemInstructionText },
+        { role: 'system', content: activeSystemInstruction },
         ...contents.map((item) => ({
           role: item.role === 'model' ? 'assistant' : 'user',
           content: (item.parts || []).map((p) => p.text || '').join('\n'),
@@ -695,8 +841,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           body: JSON.stringify({
             model,
             messages: nvidiaMessages,
-            tools: openAiToolDeclarations,
-            tool_choice: 'auto',
+            ...(webNeedsTools ? { tools: openAiToolDeclarations, tool_choice: 'auto' } : {}),
             max_tokens: effort === 'high' ? 8192 : effort === 'medium' ? 4096 : 2048,
             stream: false,
           }),
@@ -712,7 +857,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
             if (replacement) {
               model = replacement;
               if (conversationMode !== 'auto') conversationMode = replacement;
-              nvidiaMessages[0] = { role: 'system', content: systemInstructionText };
+              nvidiaMessages[0] = { role: 'system', content: activeSystemInstruction };
               continue;
             }
           }
@@ -769,6 +914,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       state.model = conversationMode;
       state.provider = provider;
       conversations.set(sessionId, state);
+      await persistHistoryTurn(sessionId, message, responseText, provider, model).catch(() => undefined);
       res.json({ text: responseText, tools: usedTools, model, provider, effort, complexity: effort, mode: conversationMode });
     } catch (error) {
       const msg = error instanceof Error ? redactSecrets(error.message) : 'Falha ao consultar a NVIDIA.';
@@ -805,8 +951,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         model,
         contents,
         config: {
-          systemInstruction: 'Você é o TuxAssist, assistente em português. Use as ferramentas disponíveis para consultar arquivos dentro da raiz permitida. As ferramentas são somente leitura; nunca afirme ter alterado ou executado algo. [SEGREDO REDIGIDO] significa que somente o valor confidencial foi ocultado intencionalmente: analise o código restante, não invente o valor e nunca peça ao usuário que o revele. Quando uma leitura indicar que há mais conteúdo, solicite a próxima página usando linha_inicio.',
-          tools: [{ functionDeclarations: declarations }],
+          systemInstruction: activeSystemInstruction,
+          ...(webNeedsTools ? { tools: [{ functionDeclarations: declarations }] } : {}),
           maxOutputTokens: effort === 'high' ? 8192 : effort === 'medium' ? 4096 : 2048,
           thinkingConfig: { thinkingLevel },
         },
@@ -849,11 +995,85 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     state.model = conversationMode;
     state.provider = provider;
     conversations.set(sessionId, state);
+    await persistHistoryTurn(sessionId, message, responseText, provider, model).catch(() => undefined);
     res.json({ text: responseText, tools: usedTools, model, provider, effort: classifyEffort(message), complexity: classifyEffort(message), mode: conversationMode });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Falha ao consultar o Gemini.';
     res.status(502).json({ error: message.slice(0, 500) });
   }
+});
+
+app.get('/api/history', async (_req: Request, res: Response) => {
+  const store = await readHistoryStore();
+  const items = store.conversas
+    .filter((c) => Array.isArray(c.mensagens) && c.mensagens.length > 0)
+    .map((c) => ({
+      id: c.id,
+      titulo: c.titulo || 'Nova conversa',
+      criada_em: c.criada_em,
+      atualizada_em: c.atualizada_em,
+      provedor: c.provedor,
+      modelo: c.modelo,
+      total_mensagens: c.mensagens.length,
+      ativa: c.id === store.conversa_ativa_id,
+    }))
+    .sort((a, b) => String(b.atualizada_em || '').localeCompare(String(a.atualizada_em || '')));
+  res.json({ conversations: items, activeId: store.conversa_ativa_id });
+});
+
+app.get('/api/history/:id', async (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  const store = await readHistoryStore();
+  const conv = store.conversas.find((c) => c.id === id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversa não encontrada.' });
+    return;
+  }
+  res.json({ conversation: conv });
+});
+
+app.post('/api/history/:id/open', async (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  const conv = await withHistoryLock(async () => {
+    const store = await readHistoryStore();
+    const found = store.conversas.find((c) => c.id === id);
+    if (!found) return null;
+    store.conversa_ativa_id = found.id;
+    await writeHistoryStore(store);
+    return found;
+  });
+  if (!conv) {
+    res.status(404).json({ error: 'Conversa não encontrada.' });
+    return;
+  }
+  res.json({ conversation: conv });
+});
+
+app.delete('/api/history/:id', async (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  const removed = await withHistoryLock(async () => {
+    const store = await readHistoryStore();
+    const before = store.conversas.length;
+    store.conversas = store.conversas.filter((c) => c.id !== id);
+    if (store.conversas.length === before) return false;
+    if (store.conversa_ativa_id === id) store.conversa_ativa_id = '';
+    conversations.delete(id);
+    await writeHistoryStore(store);
+    return true;
+  });
+  if (!removed) {
+    res.status(404).json({ error: 'Conversa não encontrada.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.delete('/api/history', async (_req: Request, res: Response) => {
+  await withHistoryLock(async () => {
+    conversations.clear();
+    await writeHistoryStore({ versao: 1, conversa_ativa_id: '', conversas: [] });
+  });
+  res.json({ ok: true });
 });
 
 app.use('/api', (_req: Request, res: Response) => {
